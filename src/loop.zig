@@ -658,7 +658,10 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                             daemon.broadcastSessionEnd(.daemon_died, 0);
                             break :daemon_loop;
                         },
-                        .Info => try daemon.handleInfo(gpa, client, &term),
+                        .Info => if (std.mem.eql(u8, msg.payload, ipc.write_capability_query)) {
+                            try ipc.appendMessage(gpa, &client.write_buf, .WriteSyncAvailable, "");
+                            client.has_pending_output = true;
+                        } else try daemon.handleInfo(gpa, client, &term),
                         .LabelGet => try daemon.handleLabelGet(gpa, client),
                         .LabelSet => try daemon.handleLabelSet(gpa, client, msg.payload),
                         .LabelClear => try daemon.handleLabelClear(gpa, client),
@@ -671,7 +674,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                             client.wants_output = true;
                         },
                         .Run => try daemon.handleRun(gpa, io, client, msg.payload),
-                        .Ack, .AttachAccepted, .TaskComplete, .LabelData, .EnvData, .SessionEnd, .CwdResponse, .Unsupported => {},
+                        .Ack, .AttachAccepted, .TaskComplete, .LabelData, .EnvData, .SessionEnd, .CwdResponse, .WriteSyncAvailable, .Unsupported => {},
                         .Write, .WriteSync => daemon.handleWrite(gpa, client, msg.payload, msg.header.tag == .WriteSync) catch |err| {
                             if (err != error.InputQueueFull and err != error.InvalidPayload) return err;
                             std.log.warn("write rejected: {s}", .{@errorName(err)});

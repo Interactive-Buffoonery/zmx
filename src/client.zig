@@ -895,11 +895,11 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     var dir = try std.Io.Dir.openDirAbsolute(io, cfg.socket_dir, .{});
     defer dir.close(io);
 
-    const result = ipc.probeSession(alloc, socket_path) catch |err| {
+    const result = ipc.probeWriteSession(alloc, io, socket_path) catch |err| {
         if (err == error.ConnectionRefused) socket.cleanupStaleSocket(io, dir, sesh);
         return error.SessionUnresponsive;
     };
-    defer result.deinit();
+    defer lib_posix.close(result.fd);
 
     var wire_buf = try std.ArrayList(u8).initCapacity(alloc, @sizeOf(u32) + remote_path.len + content.len);
     defer wire_buf.deinit(alloc);
@@ -908,7 +908,7 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     try wire_buf.appendSlice(alloc, remote_path);
     try wire_buf.appendSlice(alloc, content);
 
-    ipc.send(result.fd, .WriteSync, wire_buf.items) catch |err| switch (err) {
+    ipc.send(result.fd, if (result.synchronous) .WriteSync else .Write, wire_buf.items) catch |err| switch (err) {
         error.BrokenPipe, error.ConnectionResetByPeer => return,
         else => return err,
     };
@@ -916,19 +916,11 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     var sb = try ipc.SocketBuffer.init(alloc);
     defer sb.deinit();
 
-    // Older daemons only acknowledge queue admission. Retry with the legacy
-    // request only when the daemon explicitly rejects the new tag.
-    var using_legacy_write = false;
     while (true) {
         const n = sb.read(result.fd) catch return error.ReadFailed;
         if (n == 0) return error.ConnectionClosed;
 
         while (sb.next()) |msg| {
-            if (msg.header.tag == .Unsupported and !using_legacy_write) {
-                try ipc.send(result.fd, .Write, wire_buf.items);
-                using_legacy_write = true;
-                continue;
-            }
             if (msg.header.tag != .Ack) continue;
             if (msg.payload.len == 0 or msg.payload[0] == 0) return;
             if (msg.payload[0] == 255) return error.WriteAlreadyRunning;
