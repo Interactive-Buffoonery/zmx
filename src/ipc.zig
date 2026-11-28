@@ -363,7 +363,7 @@ const SessionProbeError = error{
     InfoSizeMismatch,
 };
 
-pub fn probeWriteSession(alloc: std.mem.Allocator, io: std.Io, socket_path: []const u8) SessionProbeError!struct {
+pub fn probeWriteSession(io: std.Io, socket_path: []const u8, buffer: *SocketBuffer) SessionProbeError!struct {
     fd: i32,
     synchronous: bool,
 } {
@@ -375,9 +375,6 @@ pub fn probeWriteSession(alloc: std.mem.Allocator, io: std.Io, socket_path: []co
     send(fd, .Info, write_capability_query) catch return error.Unexpected;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 1000;
     var polls = [_]lib_posix.pollfd{.{ .fd = fd, .events = lib_posix.POLL.IN, .revents = 0 }};
-    var buffer = SocketBuffer.init(alloc) catch return error.Unexpected;
-    defer buffer.deinit();
-
     while (true) {
         const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
         if (remaining <= 0) return error.Timeout;

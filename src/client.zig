@@ -895,7 +895,10 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     var dir = try std.Io.Dir.openDirAbsolute(io, cfg.socket_dir, .{});
     defer dir.close(io);
 
-    const result = ipc.probeWriteSession(alloc, io, socket_path) catch |err| {
+    // Retained daemons may broadcast a partial output frame after the probe reply.
+    var sb = try ipc.SocketBuffer.init(alloc);
+    defer sb.deinit();
+    const result = ipc.probeWriteSession(io, socket_path, &sb) catch |err| {
         if (err == error.ConnectionRefused) socket.cleanupStaleSocket(io, dir, sesh);
         return error.SessionUnresponsive;
     };
@@ -913,19 +916,15 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
         else => return err,
     };
 
-    var sb = try ipc.SocketBuffer.init(alloc);
-    defer sb.deinit();
-
     while (true) {
-        const n = sb.read(result.fd) catch return error.ReadFailed;
-        if (n == 0) return error.ConnectionClosed;
-
         while (sb.next()) |msg| {
             if (msg.header.tag != .Ack) continue;
             if (msg.payload.len == 0 or msg.payload[0] == 0) return;
             if (msg.payload[0] == 255) return error.WriteAlreadyRunning;
             return error.WriteFailed;
         }
+        const n = sb.read(result.fd) catch return error.ReadFailed;
+        if (n == 0) return error.ConnectionClosed;
     }
 }
 
