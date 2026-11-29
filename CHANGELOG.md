@@ -10,6 +10,10 @@ Use spec: https://common-changelog.org/
 
 - `zmx run <name> --vt` preserves terminal escape sequences in the command output
 
+### Fixed
+
+- Allow `amx write` to work with sessions kept open across an awesoMux update.
+
 ## v1.0.2 - 2026-11-24
 
 ### Fixed

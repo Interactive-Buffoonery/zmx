@@ -43,6 +43,8 @@ pub const Tag = enum(u8) {
     Tail = 35,
     /// Write the same payload as Write, and acknowledge after execution.
     WriteSync = 36,
+    /// Reply to a write capability query sent as an Info request.
+    WriteSyncAvailable = 37,
     Unsupported = 255,
     // Non-exhaustive: this enum comes off the wire via bytesToValue and
     // @fromBackingInt, so out-of-range values are representable
@@ -163,6 +165,7 @@ pub const Capture = extern struct {
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_CMD_LEN = 256;
 pub const MAX_CWD_LEN = 256;
+pub const write_capability_query = "write-sync";
 
 /// Frozen wire shape. `daemon_pid` consumes existing tail padding and does
 /// not change the 552-byte payload used by already-running daemons.
@@ -359,6 +362,37 @@ const SessionProbeError = error{
     Unexpected,
     InfoSizeMismatch,
 };
+
+pub fn probeWriteSession(io: std.Io, socket_path: []const u8, buffer: *SocketBuffer) SessionProbeError!struct {
+    fd: i32,
+    synchronous: bool,
+} {
+    const fd = try connectSession(socket_path);
+    errdefer lib_posix.close(fd);
+
+    // Old daemons ignore the Info request payload and return ordinary Info.
+    // Probe on the same connection that will receive the single write request.
+    send(fd, .Info, write_capability_query) catch return error.Unexpected;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 1000;
+    var polls = [_]lib_posix.pollfd{.{ .fd = fd, .events = lib_posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (remaining <= 0) return error.Timeout;
+        const ready = lib_posix.poll(&polls, @intCast(remaining)) catch return error.Unexpected;
+        if (ready == 0) return error.Timeout;
+        if ((buffer.read(fd) catch return error.Unexpected) == 0) return error.Unexpected;
+        while (buffer.next()) |msg| {
+            switch (msg.header.tag) {
+                .WriteSyncAvailable => if (msg.payload.len == 0) return .{ .fd = fd, .synchronous = true },
+                .Info => {
+                    if (msg.payload.len != @sizeOf(Info)) return error.InfoSizeMismatch;
+                    return .{ .fd = fd, .synchronous = false };
+                },
+                else => {},
+            }
+        }
+    }
+}
 
 pub const SessionProbeResult = struct {
     fd: i32,
