@@ -77,6 +77,7 @@ pub fn clientLoop(
 
     var stdout_buf = try std.ArrayList(u8).initCapacity(gpa, 4096);
     defer stdout_buf.deinit(gpa);
+    var stdout_offset: usize = 0;
 
     const stdin_fd = lib_posix.STDIN_FILENO;
 
@@ -135,7 +136,7 @@ pub fn clientLoop(
 
         try poll_fds.append(gpa, .{ .fd = signal.sig_pipe[0], .events = lib_posix.POLL.IN, .revents = 0 });
 
-        if (stdout_buf.items.len > 0) {
+        if (stdout_offset < stdout_buf.items.len) {
             try poll_fds.append(gpa, .{
                 .fd = lib_posix.STDOUT_FILENO,
                 .events = lib_posix.POLL.OUT,
@@ -253,13 +254,18 @@ pub fn clientLoop(
             }
         }
 
-        if (stdout_buf.items.len > 0) {
-            const n = lib_posix.write(lib_posix.STDOUT_FILENO, stdout_buf.items) catch |err| blk: {
+        const unwritten = stdout_buf.items[stdout_offset..];
+        if (unwritten.len > 0) {
+            const n = lib_posix.write(lib_posix.STDOUT_FILENO, unwritten) catch |err| blk: {
                 if (err == error.WouldBlock) break :blk 0;
                 return err;
             };
             if (n > 0) {
-                try stdout_buf.replaceRange(gpa, 0, n, &[_]u8{});
+                stdout_offset += n;
+                if (stdout_offset >= stdout_buf.items.len - stdout_offset) {
+                    stdout_buf.replaceRangeAssumeCapacity(0, stdout_offset, &.{});
+                    stdout_offset = 0;
+                }
             }
         }
 
@@ -2180,6 +2186,38 @@ test "hasTerminalClient follows attach, detach and detach-all" {
     daemon.handleDetachAll(alloc);
     try std.testing.expect(!daemon.hasTerminalClient());
     try std.testing.expectEqual(@as(?i32, null), daemon.leader_client_fd);
+}
+
+test "a remaining attached terminal takes over when the leader disconnects" {
+    const alloc = std.testing.allocator;
+    var daemon = testDaemon();
+    defer daemon.clients.deinit(alloc);
+    defer {
+        for (daemon.operations.items) |op| alloc.free(op.data);
+        daemon.operations.deinit(alloc);
+    }
+    defer daemon.handleDetachAll(alloc);
+
+    const a = try lib_posix.pipe2(.{});
+    const b = try lib_posix.pipe2(.{});
+    defer lib_posix.close(b[1]);
+    try daemon.clients.append(alloc, try testClient(alloc, a[0], false));
+    const leader = try testClient(alloc, a[1], true);
+    leader.role = .legacy;
+    leader.attachment_id = 1;
+    try daemon.clients.append(alloc, leader);
+    const follower = try testClient(alloc, b[0], true);
+    follower.role = .legacy;
+    follower.attachment_id = 2;
+    try daemon.clients.append(alloc, follower);
+
+    try daemon.setLeader(alloc, leader);
+    daemon.handleDetach(alloc, leader, 1);
+    // The fork recovers leadership through a queued claim, applied at flush.
+    try std.testing.expectEqual(@as(?i32, null), daemon.leader_client_fd);
+    try std.testing.expectEqual(@as(usize, 1), daemon.operations.items.len);
+    try std.testing.expectEqual(.recover, daemon.operations.items[0].kind);
+    try std.testing.expectEqual(follower.attachment_id, daemon.operations.items[0].source);
 }
 
 test "send queues PTY input without changing leader" {
