@@ -13,6 +13,7 @@ Use spec: https://common-changelog.org/
 ### Fixed
 
 - Allow `amx write` to work with sessions kept open across an awesoMux update.
+- Keep large output flowing smoothly to `zmx attach` when the terminal accepts it in small pieces
 
 ## v1.0.2 - 2026-11-24
 

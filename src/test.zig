@@ -1,3 +1,5 @@
+const std = @import("std");
+
 comptime {
     _ = @import("main.zig");
     _ = @import("util.zig");
@@ -12,6 +14,9 @@ comptime {
     _ = @import("status.zig");
     _ = @import("cwd.zig");
     _ = @import("log.zig");
-    _ = @import("lib.zig");
     _ = @import("client.zig");
+}
+
+test {
+    std.testing.refAllDecls(@import("lib.zig"));
 }
