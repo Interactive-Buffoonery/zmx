@@ -384,7 +384,7 @@ const yash_completions =
     \\    (*)
     \\        command -f completion//getoperands
     \\        if [ ${WORDS[#]} -eq 1 ]; then
-    \\            case ${WORDS[2]} in a|attach) command -f completion/zmx::sessions ;; esac
+    \\            case $zmxcmd in (a|attach) command -f completion/zmx::sessions ;; esac
     \\        else
     \\            complete -P "$PREFIX" -c
     \\        fi
