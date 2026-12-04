@@ -77,10 +77,14 @@ pub fn create(alloc: Allocator, io: Io, name: []const u8, opts: CreateOptions) !
     daemon.is_task_mode = opts.is_task_mode;
     daemon.quiet = opts.quiet;
 
-    const is_daemon_proc = try daemon.ensureSession(io);
+    const is_daemon_proc = daemon.ensureSession(io) catch |err| switch (err) {
+        error.AddressInUse => return false,
+        else => return err,
+    };
     if (is_daemon_proc) {
         std.process.exit(0);
     }
+    if (!daemon.created_session) return false;
 
     if (opts.labels) |kvs| {
         try setResolved(alloc, io, sesh, kvs);

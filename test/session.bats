@@ -23,9 +23,10 @@ load test_helper
   wait_for_output dev-worker ready
   [ "$("$ZMX" get dev-worker role)" = build ]
 
-  run "$ZMX" new dev-worker
+  run "$ZMX" new --labels role=other dev-worker
   [ "$status" -ne 0 ]
   [[ "$output" == *"already exists"* ]]
+  [ "$("$ZMX" get dev-worker role)" = build ]
   wait_for_clients dev-worker 0
 }
 
