@@ -10,6 +10,7 @@ Use spec: https://common-changelog.org/
 
 - `zmx create` starts a session without attaching
 - `zmx run <name> --vt` preserves terminal escape sequences in the command output
+- Supervisors can start managed sessions that reserve typed Watch for the launcher and keep ordinary terminal attach available
 
 ### Fixed
 

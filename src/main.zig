@@ -51,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
         error.Sighup => signal.reraise(.HUP),
         error.Sigint => signal.reraise(.INT),
         error.Sigterm => signal.reraise(.TERM),
+        error.ManagedSession => return printError(init.io, "request refused by a managed session", .{}),
         else => return err,
     };
 }
@@ -209,6 +210,12 @@ fn mainImpl(init: std.process.Init) !void {
         if (parsed.invalid_flag_combination) {
             return printError(io, "--existing cannot be combined with --labels", .{});
         }
+        if (parsed.invalid_managed_watch_key_flag) {
+            return printError(io, "--managed-watch-key-file requires one path", .{});
+        }
+        if (parsed.existing_only and parsed.managed_watch_key_file != null) {
+            return printError(io, "--managed-watch-key-file cannot be combined with --existing", .{});
+        }
         // Before ensureSession, so a rejected label does not leave a session
         // behind that the caller never asked for.
         if (parsed.labels) |kvs| assertLabels(io, kvs);
@@ -229,6 +236,7 @@ fn mainImpl(init: std.process.Init) !void {
                 .cwd = cwd,
                 .shell = shell_env,
                 .labels = parsed.labels,
+                .managed_watch_key_file = parsed.managed_watch_key_file,
             }) catch |err| switch (err) {
                 error.SessionNameRequired => return printError(io, "session name required", .{}),
                 else => return printError(io, "cannot create session \"{s}\": {s}", .{ parsed.session_name, @errorName(err) }),
@@ -252,7 +260,10 @@ fn mainImpl(init: std.process.Init) !void {
             .tracked_env = env_str,
             .existing_only = parsed.existing_only,
             .status_config = status_cfg,
+            .managed_watch_key_file = parsed.managed_watch_key_file,
         }) catch |err| switch (err) {
+            error.NestedManagedAttach => return printError(io, "clear ZMX_SESSION before a managed attach", .{}),
+            error.ManagedSession => return err,
             error.Sighup, error.Sigint, error.Sigterm => return err,
             error.SessionNotFound => return printError(io, "session \"{s}\" does not exist", .{parsed.session_name}),
             error.SessionUnresponsive => return printError(io, "session \"{s}\" is unresponsive", .{parsed.session_name}),
@@ -317,6 +328,7 @@ fn mainImpl(init: std.process.Init) !void {
             .shell = shell_env,
             .stdin_bytes = stdin_bytes,
         }) catch |err| switch (err) {
+            error.ManagedSession => return err,
             error.CommandRequired => return printError(io, "run requires a command (or pipe input via stdin)", .{}),
             else => return printError(io, "session not ready: {s}", .{@errorName(err)}),
         };
@@ -337,6 +349,7 @@ fn mainImpl(init: std.process.Init) !void {
         }
 
         send(gpa, io, session_name, text_parts.items, .Send) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "send failed: {s}", .{@errorName(err)});
         };
@@ -356,6 +369,7 @@ fn mainImpl(init: std.process.Init) !void {
         }
 
         send(gpa, io, session_name, text_parts.items, .Output) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "print failed: {s}", .{@errorName(err)});
         };
@@ -480,6 +494,7 @@ fn mainImpl(init: std.process.Init) !void {
         const cwd = cwd_buf[0..cwd_len];
 
         writeFile(gpa, io, session_name, file_path, cwd, shell_env) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "write failed: {s}", .{@errorName(err)});
         };
@@ -517,9 +532,9 @@ fn help(io: std.Io) !void {
         \\Usage: zmx <command> [args...]
         \\
         \\Commands:
-        \\  create|new [--labels kv] <name> [command...]
+        \\  create|new [--labels kv] [--managed-watch-key-file path] <name> [command...]
         \\                                                Create a session without attaching
-        \\  [a]ttach [--existing] [--labels kv] <name> [command...]
+        \\  [a]ttach [--existing] [--labels kv] [--managed-watch-key-file path] <name> [command...]
         \\                                                Attach, creating unless --existing
         \\  watch <name>                              Watch an existing session (no input)
         \\  [r]un <name> [-d] [--vt] [command...]              Send command without attaching
@@ -549,7 +564,9 @@ fn help(io: std.Io) !void {
         \\  `zmx set` takes. A caller that creates and then labels in two steps
         \\  leaves an unlabelled session behind if it dies between them.
         \\  --existing requires a responsive session and cannot be combined
-        \\  with --labels.
+        \\  with --labels or --managed-watch-key-file.
+        \\  --managed-watch-key-file <path> enables managed mode on newly created
+        \\  sessions. The absolute path must name a 0600 file with 32 raw key bytes.
         \\
         \\  Examples:
         \\    zmx create dev
@@ -1130,6 +1147,7 @@ fn envGet(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const
 
     const key = if (single_kv.len > 0) single_kv else null;
     const payload = client.printEnvResolved(alloc, io, session_name, key) catch |err| {
+        if (err == error.ManagedSession) return err;
         printEnvError(io, session_name, err);
     };
     defer alloc.free(payload);
@@ -1182,6 +1200,7 @@ fn labelClear(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []c
     std.log.info("label clear session={s}", .{session_name});
 
     client.clearResolved(alloc, io, session_name) catch |err| {
+        if (err == error.ManagedSession) return err;
         printLabelError(io, session_name, err);
     };
 }
@@ -1221,6 +1240,8 @@ const AttachArgs = struct {
     want_help: bool = false,
     /// `--labels` was given with nothing to apply.
     missing_labels_value: bool = false,
+    managed_watch_key_file: ?[]const u8 = null,
+    invalid_managed_watch_key_flag: bool = false,
 };
 
 /// Parses the arguments that follow `zmx attach` or `zmx create`. Flags are only recognized
@@ -1240,6 +1261,18 @@ fn parseAttachArgs(argv: []const []const u8) AttachArgs {
         if (std.mem.eql(u8, arg, existing_flag)) {
             parsed.existing_only = true;
             parsed.invalid_flag_combination = parsed.labels != null;
+            continue;
+        }
+        const key_flag = "--managed-watch-key-file";
+        const inline_key = std.mem.startsWith(u8, arg, key_flag ++ "=");
+        if (inline_key or std.mem.eql(u8, arg, key_flag)) {
+            if (!inline_key) i += 1;
+            const path = if (inline_key) arg[key_flag.len + 1 ..] else if (i < argv.len) argv[i] else "";
+            if (path.len == 0 or parsed.managed_watch_key_file != null) {
+                parsed.invalid_managed_watch_key_flag = true;
+                return parsed;
+            }
+            parsed.managed_watch_key_file = path;
             continue;
         }
         if (std.mem.startsWith(u8, arg, labels_flag ++ "=")) {
@@ -1269,21 +1302,7 @@ fn parseAttachArgs(argv: []const []const u8) AttachArgs {
 fn writeFile(gpa: std.mem.Allocator, io: std.Io, session_name: []const u8, file_path: []const u8, cwd: []const u8, shell: ?[]const u8) !void {
     _ = try zmx.create(gpa, io, session_name, .{ .cwd = cwd, .shell = shell });
 
-    const stdin_fd = lib_posix.STDIN_FILENO;
-    var stdin_buf = try std.ArrayList(u8).initCapacity(gpa, 4096);
-    defer stdin_buf.deinit(gpa);
-
-    while (true) {
-        var tmp: [4096]u8 = undefined;
-        const n = lib_posix.read(stdin_fd, &tmp) catch |err| {
-            if (err == error.WouldBlock) break;
-            return err;
-        };
-        if (n == 0) break;
-        try stdin_buf.appendSlice(gpa, tmp[0..n]);
-    }
-
-    zmx.write(gpa, io, session_name, file_path, stdin_buf.items) catch |err| {
+    client.writeFile(gpa, io, session_name, file_path, null) catch |err| {
         if (err == error.SessionUnresponsive) {
             var errbuf: [4096]u8 = undefined;
             var ew = std.Io.File.stderr().writer(io, &errbuf);

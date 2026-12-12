@@ -151,3 +151,47 @@ retains daemon_pid in its tail. New Capture requests use tag 34 with an
 eight-byte payload (format u8, three reserved bytes, scrollback rows u32);
 Unsupported uses tag 255. Capture remains outside typed Watch and Interactive
 allowlists. Legacy history requests remain compatible with running AMX daemons.
+
+## Managed sessions
+
+Pass `--managed-watch-key-file <absolute-path>` before the session name on
+`create` or `attach`. This works alongside `--labels` and a trailing command,
+including a local carrier that runs SSH. Clear an inherited `ZMX_SESSION`
+before attaching on behalf of the app. Use `attach --existing NAME` for a
+retained session.
+
+For a new daemon the launcher supplies 32 random raw bytes in a 0600 regular
+file it owns. Keep the file in a private directory and use a filename
+independent of the key. zmx rejects symlinks and invalid files before starting
+the daemon. The file is closed and only a verifier is kept at launch. The
+supervisor owns the file and can remove it once the daemon starts. The app
+needs the same key if it will authorize Watch after relaunch. Existing daemons
+keep their current mode and key even if an attach supplies a different file.
+
+On the existing 552-byte `Info` reply, byte 545 is `1` for managed mode.
+Standalone and retained legacy daemons return `0`. The daemon PID remains at
+byte 548. Native attach uses the existing Init/Input protocol, so it can
+reattach and replay without the key.
+
+To open typed Watch, first query `Info` on the same connection and verify the
+socket peer and daemon incarnation against the app's target before sending the
+key. For a managed daemon send tag 26 with a 38-byte payload. Its first six
+bytes are version `2`, role `1`, rows `u16` and columns `u16` (little-endian).
+Append the 32 raw key bytes. After `AttachAccepted`, read Authority, the
+snapshot, and live Output in the usual typed stream. Standalone daemons still
+use the six-byte version-1 request. The diagnostic `zmx watch` uses version 1.
+
+Managed daemons return tag 255 with ASCII payload `managed-session` for
+version-1 Watch, typed Interactive and its requests, `Send`, `Run`, `Write`,
+`WriteSync`, the `write-sync` capability query, client-sent `Output`, `Tail`,
+`History`, `Capture`, `EnvGet`, `DetachAll`, `Switch` and `LabelClear`. A
+connection receives PTY output only after native Init or successful Watch
+authentication. The supervisor owns its grants and closes the Watch connection
+on revocation. Same-user processes can still use native attach or access
+same-user files.
+
+Nested managed attach is rejected because a session switch carries only a name.
+For refused Run and Tail requests the daemon also sends TaskComplete with
+exit code 1 so older clients stop waiting. The previous tail CLI ignores
+that exit code and returns success. Older clients that never send a
+request receive no output. Use a matching CLI for accurate refusal messages.

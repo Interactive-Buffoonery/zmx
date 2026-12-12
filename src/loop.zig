@@ -15,6 +15,7 @@ const status = @import("status.zig");
 const cwd_mod = @import("cwd.zig");
 const terminal = @import("terminal.zig");
 const ghostty_vt = terminal.ghostty_vt;
+const managed = @import("managed.zig");
 
 /// clientLoop sends ipc commands to its corresponding daemon.  It uses poll() as its non-blocking
 /// mechanism. It will send stdin to the daemon and receive stdout from the daemon.
@@ -328,6 +329,7 @@ pub fn watchSession(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void 
                     if (!accepted) return error.WatchUnsupported;
                     return;
                 },
+                .Unsupported => if (ipc.isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession,
                 else => {},
             }
         }
@@ -544,7 +546,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                             // A passive tail may be behind on output, but it
                             // still needs the one terminal task notification.
                             for (daemon.clients.items) |c| {
-                                if (!c.wants_output and c.has_request) continue;
+                                if (!c.wants_output and (c.has_request or daemon.isManaged())) continue;
                                 ipc.appendMessage(gpa, &c.write_buf, .TaskComplete, &[_]u8{exit_code}) catch {};
                                 c.has_pending_output = true;
                             }
@@ -561,7 +563,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
                     // Broadcast data to subscribed clients.
                     for (daemon.clients.items) |client| {
-                        if (!client.receivesOutput()) continue;
+                        if (!client.receivesOutput(daemon.isManaged())) continue;
                         ipc.appendMessage(gpa, &client.write_buf, .Output, buf[0..n]) catch |err| {
                             std.log.warn(
                                 "failed to buffer output for client err={s}",
@@ -616,6 +618,15 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
                 while (client.read_buf.next()) |msg| {
                     client.has_request = true;
+                    if (!daemon.allowsManagedRequest(client, msg.header.tag, msg.payload)) {
+                        try ipc.appendMessage(gpa, &client.write_buf, .Unsupported, ipc.managed_refusal);
+                        // Older run and tail clients ignore Unsupported and wait for completion.
+                        if (msg.header.tag == .Run or msg.header.tag == .Tail) {
+                            try ipc.appendMessage(gpa, &client.write_buf, .TaskComplete, &.{1});
+                        }
+                        client.has_pending_output = true;
+                        continue;
+                    }
                     if (!daemon.allowed(client, msg.header.tag)) continue;
                     if (client.role == .pending) {
                         switch (msg.header.tag) {
@@ -777,10 +788,10 @@ pub const Client = struct {
         if (self.env_str) |s| gpa.free(s);
     }
 
-    fn receivesOutput(self: *const Client) bool {
+    fn receivesOutput(self: *const Client, is_managed: bool) bool {
         // Older tail clients never send a request. Keep their stream available,
         // but bound the backlog for undecided clients that do not read.
-        return self.wants_output or (!self.has_request and self.write_buf.items.len < 65536);
+        return self.wants_output or (!is_managed and !self.has_request and self.write_buf.items.len < 65536);
     }
 
     fn setEnv(self: *Client, gpa: std.mem.Allocator, env_str: []const u8) !void {
@@ -875,6 +886,7 @@ pub const Daemon = struct {
     child_reaped: bool = false,
     created_session: bool = false,
     quiet: bool = false,
+    watch_verifier: ?managed.WatchVerifier = null,
 
     /// Create a Daemon. Caller is responsible for freeing all variables passed
     /// into the init fn.
@@ -985,7 +997,7 @@ pub const Daemon = struct {
     /// and run the clientLoop.  If it's the daemon then we need to bail since
     /// the daemonLoop is created inside this fn and when it returns that means
     /// the daemon stopped and needs to exit.
-    pub fn ensureSession(self: *Daemon, io: std.Io) !bool {
+    pub fn ensureSession(self: *Daemon, io: std.Io, managed_watch_key_file: ?[]const u8) !bool {
         const sesh_name = self.session_name;
         std.log.info("ensure session session={s}", .{sesh_name});
         var dir = try std.Io.Dir.openDirAbsolute(io, self.cfg.socket_dir, .{});
@@ -1029,6 +1041,7 @@ pub const Daemon = struct {
             return false;
         }
 
+        if (managed_watch_key_file) |path| self.watch_verifier = try managed.WatchVerifier.load(path);
         return self.run(io, dir, sesh_name);
     }
 
@@ -1164,8 +1177,23 @@ pub const Daemon = struct {
         return size.rows > 0 and size.cols > 0 and size.rows <= 4096 and size.cols <= 4096;
     }
 
-    fn allowed(self: *Daemon, client: *Client, tag: ipc.Tag) bool {
-        _ = self;
+    fn isManaged(self: *const Daemon) bool {
+        return self.watch_verifier != null;
+    }
+
+    fn allowsManagedRequest(self: *const Daemon, client: *const Client, tag: ipc.Tag, payload: []const u8) bool {
+        const verifier = self.watch_verifier orelse return true;
+        return switch (tag) {
+            .Init, .Input, .Resize, .ResizePixels, .Detach, .CwdQuery, .Kill, .LabelGet, .LabelSet, .EnvSet => true,
+            .Info => !std.mem.eql(u8, payload, ipc.write_capability_query),
+            .Authority => client.role == .watch,
+            .AttachRole => client.role == .pending and payload.len == 6 + managed.key_len and
+                payload[0] == managed.watch_version and payload[1] == 1 and verifier.matches(payload[6..][0..managed.key_len]),
+            else => false,
+        };
+    }
+
+    fn allowed(_: *Daemon, client: *Client, tag: ipc.Tag) bool {
         if (client.role == .watch) return switch (tag) {
             .Authority, .Info, .History, .CwdQuery, .LabelGet, .Detach => true,
             else => false,
@@ -1201,7 +1229,9 @@ pub const Daemon = struct {
             return;
         }
         if (tag == .AttachRole) {
-            if (client.role != .pending or payload.len != 6 or payload[0] != 1) return;
+            if (client.role != .pending) return;
+            if (payload.len < 6) return;
+            if (!self.isManaged() and (payload.len != 6 or payload[0] != 1)) return;
             if (payload[1] != 1 and payload[1] != 2) return;
             const size = ipc.Resize{ .rows = std.mem.readInt(u16, payload[2..4], .little), .cols = std.mem.readInt(u16, payload[4..6], .little) };
             if (!validSize(size)) return;
@@ -1681,6 +1711,7 @@ pub const Daemon = struct {
         info.created_at = self.created_at;
         info.task_ended_at = self.task_ended_at orelse 0;
         info.task_exit_code = self.task_exit_code orelse 0;
+        info.managed = @intFromBool(self.isManaged());
         info.daemon_pid = @intCast(std.c.getpid());
 
         // Build command string from args, re-quoting args that contain
@@ -1858,7 +1889,7 @@ pub const Daemon = struct {
         self.setPwd(term);
         self.has_pty_output = true;
         for (self.clients.items) |client| {
-            if (!client.receivesOutput()) continue;
+            if (!client.receivesOutput(self.isManaged())) continue;
             try ipc.appendMessage(gpa, &client.write_buf, .Output, payload);
             client.has_pending_output = true;
         }

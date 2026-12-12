@@ -17,6 +17,7 @@ It does not prove macOS or awesoMux behavior. For attach changes, also run:
 
 ```sh
 zig build && zig build test-replay && python3 test/attach_scrollback.py zig-out/bin/zmx
+python3 -B test/managed_session.py zig-out/bin/zmx
 ```
 
 Use the exact [PR template](.github/pull_request_template.md) sections, remove

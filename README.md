@@ -24,6 +24,8 @@
 > - **Existing-only attach** — attach to a verified live session without creating one.
 > - **Typed roles and authority** — watch-only or interactive clients, explicit takeover,
 >   leaderless recovery with reconnect grace, and an ordered input/resize queue.
+> - **Managed sessions** — supervisors can restrict direct automation and require a
+>   key for typed Watch while keeping native attach available.
 > - **Framed list metadata** — Base64 paths and commands, with reserved label names.
 > - **Daemon-liveness verification** — retry probes and recover refused sockets;
 >   timeouts and incompatible replies preserve the socket and fail the attach.
