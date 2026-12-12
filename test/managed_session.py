@@ -121,11 +121,19 @@ def check_managed(binary, legacy, root, env):
             for args in (('send', 'managed', 'BLOCKED-CLI\n'), ('history', 'managed'),
                          ('print', 'managed', 'BLOCKED-PRINT'), ('clear', 'managed'),
                          ('run', 'managed', 'true'), ('print-env', 'managed'),
-                         ('write', 'managed', str(root / 'blocked-write'))):
+                         ('tail', 'managed')):
                 refused = subprocess.run([binary, *args], input=b'test', env=env,
                                          capture_output=True, timeout=4)
                 assert refused.returncode == 1 and not refused.stdout, args[0]
                 assert b'managed session' in refused.stderr, args[0]
+
+            with subprocess.Popen([binary, 'write', 'managed', str(root / 'blocked-write')],
+                                  stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as writer:
+                try:
+                    assert writer.wait(timeout=4) == 1 and b'managed session' in writer.stderr.read()
+                finally:
+                    if writer.poll() is None:
+                        writer.kill()
 
             for args in (('run', 'managed', 'true'), ('tail', 'managed')):
                 refused = subprocess.run([legacy, *args], env=env, capture_output=True, timeout=4)

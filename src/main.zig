@@ -1302,21 +1302,7 @@ fn parseAttachArgs(argv: []const []const u8) AttachArgs {
 fn writeFile(gpa: std.mem.Allocator, io: std.Io, session_name: []const u8, file_path: []const u8, cwd: []const u8, shell: ?[]const u8) !void {
     _ = try zmx.create(gpa, io, session_name, .{ .cwd = cwd, .shell = shell });
 
-    const stdin_fd = lib_posix.STDIN_FILENO;
-    var stdin_buf = try std.ArrayList(u8).initCapacity(gpa, 4096);
-    defer stdin_buf.deinit(gpa);
-
-    while (true) {
-        var tmp: [4096]u8 = undefined;
-        const n = lib_posix.read(stdin_fd, &tmp) catch |err| {
-            if (err == error.WouldBlock) break;
-            return err;
-        };
-        if (n == 0) break;
-        try stdin_buf.appendSlice(gpa, tmp[0..n]);
-    }
-
-    zmx.write(gpa, io, session_name, file_path, stdin_buf.items) catch |err| {
+    client.writeFile(gpa, io, session_name, file_path, null) catch |err| {
         if (err == error.SessionUnresponsive) {
             var errbuf: [4096]u8 = undefined;
             var ew = std.Io.File.stderr().writer(io, &errbuf);

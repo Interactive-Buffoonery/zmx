@@ -837,6 +837,11 @@ pub fn print(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !voi
 
 /// Write `content` to `remote_path` inside the session (like `zmx write`).
 pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8, content: []const u8) !void {
+    return writeFile(alloc, io, name, remote_path, content);
+}
+
+// The CLI passes null to read stdin only after the daemon accepts the probe.
+pub fn writeFile(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8, content: ?[]const u8) !void {
     signal.ignoreSigpipe();
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
@@ -860,12 +865,24 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     };
     defer lib_posix.close(result.fd);
 
-    var wire_buf = try std.ArrayList(u8).initCapacity(alloc, @sizeOf(u32) + remote_path.len + content.len);
+    var wire_buf = try std.ArrayList(u8).initCapacity(alloc, @sizeOf(u32) + remote_path.len + if (content) |bytes| bytes.len else 4096);
     defer wire_buf.deinit(alloc);
     const path_len: u32 = @intCast(remote_path.len);
     try wire_buf.appendSlice(alloc, std.mem.asBytes(&path_len));
     try wire_buf.appendSlice(alloc, remote_path);
-    try wire_buf.appendSlice(alloc, content);
+    if (content) |bytes| {
+        try wire_buf.appendSlice(alloc, bytes);
+    } else {
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = lib_posix.read(lib_posix.STDIN_FILENO, &tmp) catch |err| {
+                if (err == error.WouldBlock) break;
+                return err;
+            };
+            if (n == 0) break;
+            try wire_buf.appendSlice(alloc, tmp[0..n]);
+        }
+    }
 
     ipc.send(result.fd, if (result.synchronous) .WriteSync else .Write, wire_buf.items) catch |err| switch (err) {
         error.BrokenPipe, error.ConnectionResetByPeer => return,
