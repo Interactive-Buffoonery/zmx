@@ -28,6 +28,7 @@ pub const CreateOptions = struct {
     labels: ?[]const u8 = null,
     is_task_mode: bool = false,
     quiet: bool = false,
+    managed_watch_key_file: ?[]const u8 = null,
 };
 
 pub const AttachOptions = struct {
@@ -38,6 +39,7 @@ pub const AttachOptions = struct {
     shell: ?[]const u8 = null,
     labels: ?[]const u8 = null,
     tracked_env: ?[]const u8 = null,
+    managed_watch_key_file: ?[]const u8 = null,
 };
 
 pub const RunOptions = struct {
@@ -77,7 +79,7 @@ pub fn create(alloc: Allocator, io: Io, name: []const u8, opts: CreateOptions) !
     daemon.is_task_mode = opts.is_task_mode;
     daemon.quiet = opts.quiet;
 
-    const is_daemon_proc = daemon.ensureSession(io) catch |err| switch (err) {
+    const is_daemon_proc = daemon.ensureSession(io, opts.managed_watch_key_file) catch |err| switch (err) {
         error.AddressInUse => return false,
         else => return err,
     };
@@ -110,8 +112,11 @@ pub fn connect(alloc: Allocator, io: Io, name: []const u8) !i32 {
 /// Attach the current process's stdin/stdout TTY to a session (creating if needed).
 pub fn attach(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !void {
     signal.ignoreSigpipe();
-    if (opts.existing_only and opts.labels != null) return error.InvalidFlagCombination;
-    if (comptime !has_daemon) return attachClientOnly(alloc, io, name, opts);
+    if (opts.existing_only and (opts.labels != null or opts.managed_watch_key_file != null)) return error.InvalidFlagCombination;
+    if (comptime !has_daemon) {
+        if (opts.managed_watch_key_file != null) return error.InvalidFlagCombination;
+        return attachClientOnly(alloc, io, name, opts);
+    }
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
     var cfg = try Cfg.init(alloc, io);
@@ -122,7 +127,7 @@ pub fn attach(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !
     daemon.command = opts.command;
     if (opts.cwd) |cwd| daemon.setCwd(cwd);
     if (opts.shell) |sh| daemon.shell = sh;
-    return attachDaemon(alloc, io, &daemon, opts.tracked_env orelse "", opts.status_config, opts.labels, opts.existing_only);
+    return attachDaemon(alloc, io, &daemon, opts);
 }
 fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !void {
     signal.ignoreSigpipe();
@@ -210,14 +215,11 @@ fn attachDaemon(
     gpa: std.mem.Allocator,
     io: std.Io,
     daemon: *Daemon,
-    env_str: []const u8,
-    status_cfg: status.StatusConfig,
-    labels: ?[]const u8,
-    existing_only: bool,
+    opts: AttachOptions,
 ) !void {
     var identity: ?ipc.SessionProbeResult = null;
     defer if (identity) |probe| probe.deinit();
-    if (existing_only) {
+    if (opts.existing_only) {
         identity = try verifyExistingSession(
             gpa,
             io,
@@ -236,8 +238,8 @@ fn attachDaemon(
         return ipc.send(fd, .Switch, daemon.session_name);
     }
 
-    if (!existing_only) {
-        const is_daemon_proc = try daemon.ensureSession(io);
+    if (!opts.existing_only) {
+        const is_daemon_proc = try daemon.ensureSession(io, opts.managed_watch_key_file);
         if (is_daemon_proc) std.process.exit(0);
     }
 
@@ -245,21 +247,21 @@ fn attachDaemon(
     // terminal. Doing it here rather than in a follow-up `zmx set` keeps a
     // supervisor from leaving an unlabelled session behind if it dies in
     // between the two calls.
-    if (labels) |kvs| {
+    if (opts.labels) |kvs| {
         try setResolved(gpa, io, daemon.session_name, kvs);
     }
 
-    const client_sock = if (existing_only)
+    const client_sock = if (opts.existing_only)
         identity.?.takeFd()
     else
         try socket.sessionConnect(daemon.socket_path);
-    if (!existing_only and status_cfg.path != null and status_cfg.token != null) {
+    if (!opts.existing_only and opts.status_config.path != null and opts.status_config.token != null) {
         identity = ipc.probeSession(gpa, daemon.socket_path) catch null;
         if (identity) |*probe| lib_posix.close(probe.takeFd());
     }
     status.StatusFile.emitAttached(
         gpa,
-        status_cfg,
+        opts.status_config,
         daemon.created_session,
         if (identity) |probe| probe.info.daemon_pid else 0,
         if (identity) |probe| probe.info.created_at else 0,
@@ -315,7 +317,7 @@ fn attachDaemon(
     const clear_seq = "\x1b[2J\x1b[H";
     _ = try lib_posix.write(lib_posix.STDOUT_FILENO, clear_seq);
 
-    const looper = try loop.clientLoop(client_sock, env_str, status_cfg, daemon.session_name, io);
+    const looper = try loop.clientLoop(client_sock, opts.tracked_env orelse "", opts.status_config, daemon.session_name, io);
     switch (looper.kind) {
         .detach => return,
         .switch_session => {
@@ -349,7 +351,10 @@ fn attachDaemon(
                 std.log.info("switching to new session cwd={s}", .{switch_cwd});
                 target_daemon.setCwd(switch_cwd);
                 target_daemon.shell = daemon.shell;
-                return attachDaemon(gpa, io, &target_daemon, env_str, status_cfg, null, false);
+                return attachDaemon(gpa, io, &target_daemon, .{
+                    .tracked_env = opts.tracked_env,
+                    .status_config = opts.status_config,
+                });
             }
         },
     }
@@ -581,6 +586,7 @@ fn tailInternal(
                         .TaskComplete => {
                             task_complete_code = if (msg.payload.len > 0) msg.payload[0] else 0;
                         },
+                        .Unsupported => if (ipc.isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession,
                         else => {},
                     }
                 }
@@ -639,7 +645,7 @@ pub fn run(
         daemon.is_task_mode = true;
         if (opts.cwd) |cwd| daemon.setCwd(cwd);
         if (opts.shell) |sh| daemon.shell = sh;
-        const is_daemon_proc = try daemon.ensureSession(io);
+        const is_daemon_proc = try daemon.ensureSession(io, null);
         if (is_daemon_proc) std.process.exit(0);
     }
 
@@ -839,6 +845,7 @@ pub fn send(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !void
         return error.SessionUnresponsive;
     };
     defer probe_result.deinit();
+    if (probe_result.info.managed == 1) return error.ManagedSession;
 
     ipc.send(probe_result.fd, .Send, bytes) catch |err| switch (err) {
         error.ConnectionResetByPeer, error.BrokenPipe => return,
@@ -866,6 +873,7 @@ pub fn print(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !voi
         return error.SessionUnresponsive;
     };
     defer probe_result.deinit();
+    if (probe_result.info.managed == 1) return error.ManagedSession;
 
     ipc.send(probe_result.fd, .Output, bytes) catch |err| switch (err) {
         error.ConnectionResetByPeer, error.BrokenPipe => return,
@@ -893,6 +901,7 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     defer sb.deinit();
     const result = ipc.probeWriteSession(io, socket_path, &sb) catch |err| {
         if (err == error.ConnectionRefused) socket.cleanupStaleSocket(io, dir, sesh);
+        if (err == error.ManagedSession) return err;
         return error.SessionUnresponsive;
     };
     defer lib_posix.close(result.fd);
@@ -974,6 +983,7 @@ pub fn historyRangeResolved(alloc: Allocator, io: Io, sesh: []const u8, format: 
         if (n == 0) return error.ConnectionClosed;
 
         while (sb.next()) |msg| {
+            if (ipc.isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession;
             if (msg.header.tag == reply_tag) {
                 return alloc.dupe(u8, msg.payload);
             }

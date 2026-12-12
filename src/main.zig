@@ -51,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
         error.Sighup => signal.reraise(.HUP),
         error.Sigint => signal.reraise(.INT),
         error.Sigterm => signal.reraise(.TERM),
+        error.ManagedSession => return printError(init.io, "request refused by a managed session", .{}),
         else => return err,
     };
 }
@@ -209,6 +210,12 @@ fn mainImpl(init: std.process.Init) !void {
         if (parsed.invalid_flag_combination) {
             return printError(io, "--existing cannot be combined with --labels", .{});
         }
+        if (parsed.invalid_managed_watch_key_flag) {
+            return printError(io, "--managed-watch-key-file requires one path", .{});
+        }
+        if (parsed.existing_only and parsed.managed_watch_key_file != null) {
+            return printError(io, "--managed-watch-key-file cannot be combined with --existing", .{});
+        }
         // Before ensureSession, so a rejected label does not leave a session
         // behind that the caller never asked for.
         if (parsed.labels) |kvs| assertLabels(io, kvs);
@@ -229,6 +236,7 @@ fn mainImpl(init: std.process.Init) !void {
                 .cwd = cwd,
                 .shell = shell_env,
                 .labels = parsed.labels,
+                .managed_watch_key_file = parsed.managed_watch_key_file,
             }) catch |err| switch (err) {
                 error.SessionNameRequired => return printError(io, "session name required", .{}),
                 else => return printError(io, "cannot create session \"{s}\": {s}", .{ parsed.session_name, @errorName(err) }),
@@ -252,6 +260,7 @@ fn mainImpl(init: std.process.Init) !void {
             .tracked_env = env_str,
             .existing_only = parsed.existing_only,
             .status_config = status_cfg,
+            .managed_watch_key_file = parsed.managed_watch_key_file,
         }) catch |err| switch (err) {
             error.Sighup, error.Sigint, error.Sigterm => return err,
             error.SessionNotFound => return printError(io, "session \"{s}\" does not exist", .{parsed.session_name}),
@@ -550,6 +559,8 @@ fn help(io: std.Io) !void {
         \\  leaves an unlabelled session behind if it dies between them.
         \\  --existing requires a responsive session and cannot be combined
         \\  with --labels.
+        \\  --managed-watch-key-file <path> enables managed mode on newly created
+        \\  sessions. The absolute path must name a 0600 file with 32 raw key bytes.
         \\
         \\  Examples:
         \\    zmx create dev
@@ -1221,6 +1232,8 @@ const AttachArgs = struct {
     want_help: bool = false,
     /// `--labels` was given with nothing to apply.
     missing_labels_value: bool = false,
+    managed_watch_key_file: ?[]const u8 = null,
+    invalid_managed_watch_key_flag: bool = false,
 };
 
 /// Parses the arguments that follow `zmx attach` or `zmx create`. Flags are only recognized
@@ -1240,6 +1253,15 @@ fn parseAttachArgs(argv: []const []const u8) AttachArgs {
         if (std.mem.eql(u8, arg, existing_flag)) {
             parsed.existing_only = true;
             parsed.invalid_flag_combination = parsed.labels != null;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--managed-watch-key-file")) {
+            if (i + 1 >= argv.len or parsed.managed_watch_key_file != null) {
+                parsed.invalid_managed_watch_key_flag = true;
+                return parsed;
+            }
+            i += 1;
+            parsed.managed_watch_key_file = argv[i];
             continue;
         }
         if (std.mem.startsWith(u8, arg, labels_flag ++ "=")) {

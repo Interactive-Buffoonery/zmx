@@ -166,9 +166,10 @@ pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_CMD_LEN = 256;
 pub const MAX_CWD_LEN = 256;
 pub const write_capability_query = "write-sync";
+pub const managed_refusal = "managed-session";
 
-/// Frozen wire shape. `daemon_pid` consumes existing tail padding and does
-/// not change the 552-byte payload used by already-running daemons.
+/// Frozen wire shape. `managed` and `daemon_pid` use existing tail padding
+/// in the 552-byte payload used by already-running daemons.
 pub const Info = extern struct {
     clients_len: u64,
     pid: i32,
@@ -179,8 +180,13 @@ pub const Info = extern struct {
     created_at: u64,
     task_ended_at: u64,
     task_exit_code: u8,
+    managed: u8,
     daemon_pid: i32,
 };
+
+pub fn isManagedRefusal(tag: Tag, payload: []const u8) bool {
+    return tag == .Unsupported and std.mem.eql(u8, payload, managed_refusal);
+}
 
 pub fn expectedLength(data: []const u8) ?usize {
     if (data.len < @sizeOf(Header)) return null;
@@ -361,6 +367,7 @@ const SessionProbeError = error{
     ConnectionRefused,
     Unexpected,
     InfoSizeMismatch,
+    ManagedSession,
 };
 
 pub fn probeWriteSession(io: std.Io, socket_path: []const u8, buffer: *SocketBuffer) SessionProbeError!struct {
@@ -388,6 +395,7 @@ pub fn probeWriteSession(io: std.Io, socket_path: []const u8, buffer: *SocketBuf
                     if (msg.payload.len != @sizeOf(Info)) return error.InfoSizeMismatch;
                     return .{ .fd = fd, .synchronous = false };
                 },
+                .Unsupported => if (isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession,
                 else => {},
             }
         }
@@ -577,6 +585,7 @@ pub fn roundTripForTag(
         const n = sb.read(fd) catch return error.Unexpected;
         if (n == 0) return error.Unexpected;
         while (sb.next()) |msg| {
+            if (isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession;
             if (msg.header.tag == expected_tag) {
                 return alloc.dupe(u8, msg.payload) catch return error.Unexpected;
             }

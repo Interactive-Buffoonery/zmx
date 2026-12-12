@@ -43,5 +43,8 @@ jobs:
       - name: Attach regression
         run: zig build && zig build test-replay && python3 test/attach_scrollback.py zig-out/bin/zmx
 
+      - name: Managed session regression
+        run: python3 -B test/managed_session.py zig-out/bin/zmx
+
       - name: PR automation tests
         run: node --test .github/scripts/test/*.test.mjs
