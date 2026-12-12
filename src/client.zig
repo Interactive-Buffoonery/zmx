@@ -884,10 +884,7 @@ pub fn writeFile(alloc: Allocator, io: Io, name: []const u8, remote_path: []cons
         }
     }
 
-    ipc.send(result.fd, if (result.synchronous) .WriteSync else .Write, wire_buf.items) catch |err| switch (err) {
-        error.BrokenPipe, error.ConnectionResetByPeer => return,
-        else => return err,
-    };
+    try ipc.send(result.fd, if (result.synchronous) .WriteSync else .Write, wire_buf.items);
 
     while (true) {
         while (sb.next()) |msg| {
