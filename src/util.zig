@@ -580,9 +580,6 @@ fn parseDecimal(buf: []const u8, pos: *usize) ?u32 {
     return value;
 }
 
-/// True when the whole payload is one or more complete SGR or legacy X10
-/// mouse reports. Partial or mixed payloads return false so real input is
-/// forwarded conservatively.
 pub const HistoryFormat = enum(u8) {
     plain = 0,
     vt = 1,

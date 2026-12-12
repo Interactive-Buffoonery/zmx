@@ -152,15 +152,6 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
     const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
     defer alloc.free(socket_path);
 
-    if (has_daemon) {
-        var daemon = Daemon.init(io, &cfg, sesh, socket_path);
-        daemon.command = opts.command;
-        if (opts.cwd) |cwd| daemon.setCwd(cwd);
-        if (opts.shell) |sh| daemon.shell = sh;
-        const is_daemon_proc = try daemon.ensureSession(io);
-        if (is_daemon_proc) std.process.exit(0);
-    }
-
     if (opts.labels) |kvs| {
         try setResolved(alloc, io, sesh, kvs);
     }
@@ -209,8 +200,6 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
                 _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
                 var new_opts = opts;
                 new_opts.labels = null;
-                new_opts.command = null;
-                if (looper.cwd) |new_cwd| new_opts.cwd = new_cwd;
                 return attachClientOnly(alloc, io, target_name, new_opts);
             }
         },
@@ -264,7 +253,7 @@ fn attachDaemon(
         identity.?.takeFd()
     else
         try socket.sessionConnect(daemon.socket_path);
-    if (!existing_only) {
+    if (!existing_only and status_cfg.path != null and status_cfg.token != null) {
         identity = ipc.probeSession(gpa, daemon.socket_path) catch null;
         if (identity) |*probe| lib_posix.close(probe.takeFd());
     }
