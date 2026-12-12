@@ -1,9 +1,8 @@
 # Typed terminal attachments
 
-This fork adds a local socket contract for awesoMux #827, stacked on
-`480fc5e` (existing-only attach). It preserves all old tags, the 8-byte header,
+Typed attachments use the existing AMX socket contract with an 8-byte header
 and the 4-byte legacy Init/Resize payload. Payload integers below are little
-endian; lengths are exact unless a trailing byte batch is stated.
+endian. Lengths are exact unless a trailing byte batch is stated.
 
 Two shapes were considered: extending legacy Init/Input, or adding typed
 messages. Extensions are ambiguous to old daemons and cannot distinguish user
@@ -25,8 +24,8 @@ Clients must receive AttachAccepted before using the typed contract. An old
 daemon ignores tag 26: unsupported/timeout is terminal, with no Init, legacy
 input or session-creation fallback. `zmx watch NAME` implements this rule and
 connects only to an existing socket. It does not read stdin or forward terminal
-replies; Ctrl-C exits. Authority updates go to stderr. This diagnostic terminal
-client is not the paired-device relay or its safe remote renderer.
+replies. Ctrl-C exits. The diagnostic client prints raw PTY output to stdout
+and authority updates to stderr.
 
 Watch is permanent for that connection. Its dispatch allowlist permits only
 Authority, Info, History, CwdQuery, LabelGet and Detach. This blocks repeated
@@ -65,11 +64,10 @@ the leader downgrades, and the session is leaderless, the same claim is
 queued for the attachment whose Init, Resize or ResizePixels arrived most
 recently. awesoMux sends its pane's attach client SIGWINCH on focus, so the
 pane last looked at wins. A typed leader whose socket closes holds the
-session leaderless for 5 seconds first, so a phone that reconnects does not
-reflow the grid twice; other departures do not shorten the wait, and any
-claim, including a Mac pane's resize, ends it. A downgrade elects at once.
-Typed attachments, Watch and automation never recover leadership; the phone
-keeps its explicit claim. Before serializing a re-attaching pane's snapshot,
+session leaderless for 5 seconds to preserve the grid across a brief reconnect.
+Other departures leave the deadline in place. Any claim, including a Mac
+pane's resize, ends the wait. A downgrade elects at once. A reconnected typed
+client must claim leadership again. Before replaying a re-attaching pane,
 the daemon attempts to flush queued operations. If an earlier PTY write is
 blocked, recovery stays queued and the snapshot can use the previous grid.
 Automation is classified only before Init, so a client that sends Init and
@@ -93,13 +91,10 @@ bytes cannot be withdrawn. Automation Send does not claim or resize. Watch
 attachments affect neither synthetic focus reports nor fallback DA responses.
 A typed leader suppresses the daemon's fallback DA response.
 
-Legacy `attach` remains compatible with old daemons and uses `isUserInput` to
-classify its arbitrary stdin stream. That heuristic cannot prove provenance
-when replies and keystrokes are coalesced. The relevant upstream kitty status
-reply fix from `54b212d` is included without unrelated dependency/pin changes.
-Legacy followers suppress recognized replies at the daemon, but complete Mac
-renderer reply suppression and authority presentation require a typed native
-input seam. This work does not claim that native/relay acceptance.
+Legacy `attach` works with older AMX daemons and uses `isUserInput` to classify
+its stdin stream. The daemon drops recognized replies from legacy followers.
+When one read contains both replies and keystrokes, the daemon classifies the
+whole payload together.
 
 Run `python3 test/leadership.py ./zig-out/bin/zmx` under the host's heavy
 gate. The maintained real-socket harness covers watch mutation bypasses,
@@ -111,9 +106,8 @@ queued-input downgrade. The fresh-session cases cover creator cell/pixel
 settling, exact pre-input CPR/OSC reply and lone-ESC bytes, creator yield,
 typed retained-grid and legacy recovering reattach, typed task non-election,
 and Watch-first ordering, through both legacy and typed handshakes. The
-fixture records kernel PTY size and actual input receipts. This does not prove
-native Mac reattachment, follower layout/leader indicator, paired-device
-authorization, snapshot generations/gaps, or real TUI/VoiceOver behavior.
+fixture records kernel PTY size and actual input receipts. The harness
+exercises the daemon socket and PTY directly.
 
 ## Queue regression checks
 
