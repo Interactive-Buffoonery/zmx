@@ -59,9 +59,6 @@ fn mainImpl(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    const status_cfg = try status.StatusConfig.takeFromEnv(gpa);
-    defer status_cfg.deinit(gpa);
-
     // Every subcommand may write to a Unix-domain socket; a peer that
     // disappears between probe and send would otherwise kill us before
     // write() can return BrokenPipe. Inherited across fork, so this also
@@ -243,6 +240,9 @@ fn mainImpl(init: std.process.Init) !void {
         const env_keys = lib_posix.getenv("ZMX_TRACK_ENV") orelse cfg.tracked_envs;
         const env_str = try getTrackedEnvStr(gpa, env_keys, init.environ_map);
         defer gpa.free(env_str);
+
+        const status_cfg = try status.StatusConfig.takeFromEnv(gpa);
+        defer status_cfg.deinit(gpa);
 
         zmx.attach(gpa, io, parsed.session_name, .{
             .command = command,

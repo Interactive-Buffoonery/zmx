@@ -741,7 +741,7 @@ const ClientResult = struct {
     cwd: ?[]const u8 = null,
 };
 
-/// How long a dropped phone or iPad keeps a leaderless session at its size.
+/// Time allowed for a typed leader to reconnect before legacy recovery.
 const LEADER_GRACE_MS = 5000;
 
 const AttachmentRole = enum { pending, legacy, watch, interactive, automation };
@@ -958,9 +958,8 @@ pub const Daemon = struct {
         _ = self.clients.orderedRemove(i);
         if (was_leader) self.broadcastAuthority(gpa) catch {};
         if (typed_leader) {
-            // A phone that drops usually reconnects within moments; electing a
-            // Mac pane now would reflow twice. Read the clock here: earlier
-            // work in this iteration may have taken a while.
+            // Preserve the grid for a typed reconnect. Read the clock here:
+            // earlier work in this iteration may have taken a while.
             self.now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
             self.recovery_deadline_ms = self.now_ms + LEADER_GRACE_MS;
         } else if (self.leader_client_fd == null) {

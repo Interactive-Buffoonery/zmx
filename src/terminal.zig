@@ -13,6 +13,9 @@ pub const ghostty_vt = if (has_daemon) @import("ghostty-vt") else struct {
 
 pub const HistoryFormat = util.HistoryFormat;
 
+/// True when the whole payload is one or more complete SGR or legacy X10
+/// mouse reports. Partial or mixed payloads return false so real input is
+/// forwarded conservatively.
 pub fn isMouseReport(payload: []const u8) bool {
     if (payload.len == 0) return false;
     var pos: usize = 0;
@@ -55,8 +58,23 @@ fn consumeLegacyMouseReport(payload: []const u8) ?usize {
     return 6;
 }
 
+/// True when a CSI carries a private marker (`?`, `>`, `=`, `<`). Keyboard
+/// encodings never use one, but the replies a terminal sends on its own do:
+/// kitty keyboard flags (`CSI ? flags u`), DA1 (`CSI ? 62;22 c`), DA2
+/// (`CSI > 1;10;0 c`), DECRPM (`CSI ? 2026;2 $ y`), color scheme (`CSI ? 997;1 n`).
+fn hasPrivateMarker(csi: ghostty_vt.Parser.Action.CSI) bool {
+    for (csi.intermediates) |b| {
+        if (b == '?' or b == '>' or b == '=' or b == '<') return true;
+    }
+    return false;
+}
+
 /// Detect if the payload contains user input that should be printed to the screen or
 /// is a key combination like up-arrow, backspace, enter, ctrl+f, etc.
+///
+/// Terminal-generated replies must not count: every attached client's terminal
+/// answers the queries the app broadcasts, so a reply from a passive viewer
+/// would otherwise make it leader and resize the session to its window.
 pub fn isUserInput(payload: []const u8) bool {
     var parser = ghostty_vt.Parser.init();
     var i: usize = 0;
@@ -77,17 +95,11 @@ pub fn isUserInput(payload: []const u8) bool {
             switch (action) {
                 .print => return true, // printable characters
                 .csi_dispatch => |csi| {
-                    const private_reply = for (csi.intermediates) |b| {
-                        if (b == '?' or b == '>' or b == '=' or b == '<') break true;
-                    } else false;
-                    if (private_reply) continue;
+                    // Skip replies and keep scanning for coalesced keystrokes.
+                    if (hasPrivateMarker(csi)) continue;
                     // kitty keyboard: CSI ... u or CSI ... ~
                     // legacy modified keys: CSI 27 ; ... ~
-                    // arrow/function keys with modifiers: CSI 1 ; <mod> A-D
-                    // CSI ? flags u is the terminal's reply to a kitty keyboard status
-                    // query, not a key press; skip it and keep scanning the payload
-                    const status_reply = csi.final == 'u' and csi.intermediates.len > 0 and csi.intermediates[0] == '?';
-                    if (!status_reply and (csi.final == 'u' or csi.final == '~')) return true;
+                    if (csi.final == 'u' or csi.final == '~') return true;
                     // Ordinary and modified CSI arrows are keyboard input.
                     if (csi.final >= 'A' and csi.final <= 'D' and csi.intermediates.len == 0) return true;
                     if (csi.intermediates.len == 0) {
