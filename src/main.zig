@@ -262,6 +262,8 @@ fn mainImpl(init: std.process.Init) !void {
             .status_config = status_cfg,
             .managed_watch_key_file = parsed.managed_watch_key_file,
         }) catch |err| switch (err) {
+            error.NestedManagedAttach => return printError(io, "clear ZMX_SESSION before a managed attach", .{}),
+            error.ManagedSession => return err,
             error.Sighup, error.Sigint, error.Sigterm => return err,
             error.SessionNotFound => return printError(io, "session \"{s}\" does not exist", .{parsed.session_name}),
             error.SessionUnresponsive => return printError(io, "session \"{s}\" is unresponsive", .{parsed.session_name}),
@@ -326,6 +328,7 @@ fn mainImpl(init: std.process.Init) !void {
             .shell = shell_env,
             .stdin_bytes = stdin_bytes,
         }) catch |err| switch (err) {
+            error.ManagedSession => return err,
             error.CommandRequired => return printError(io, "run requires a command (or pipe input via stdin)", .{}),
             else => return printError(io, "session not ready: {s}", .{@errorName(err)}),
         };
@@ -346,6 +349,7 @@ fn mainImpl(init: std.process.Init) !void {
         }
 
         send(gpa, io, session_name, text_parts.items, .Send) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "send failed: {s}", .{@errorName(err)});
         };
@@ -365,6 +369,7 @@ fn mainImpl(init: std.process.Init) !void {
         }
 
         send(gpa, io, session_name, text_parts.items, .Output) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "print failed: {s}", .{@errorName(err)});
         };
@@ -489,6 +494,7 @@ fn mainImpl(init: std.process.Init) !void {
         const cwd = cwd_buf[0..cwd_len];
 
         writeFile(gpa, io, session_name, file_path, cwd, shell_env) catch |err| {
+            if (err == error.ManagedSession) return err;
             if (err == error.SessionUnresponsive) std.process.exit(1);
             return printError(io, "write failed: {s}", .{@errorName(err)});
         };
@@ -526,9 +532,9 @@ fn help(io: std.Io) !void {
         \\Usage: zmx <command> [args...]
         \\
         \\Commands:
-        \\  create|new [--labels kv] <name> [command...]
+        \\  create|new [--labels kv] [--managed-watch-key-file path] <name> [command...]
         \\                                                Create a session without attaching
-        \\  [a]ttach [--existing] [--labels kv] <name> [command...]
+        \\  [a]ttach [--existing] [--labels kv] [--managed-watch-key-file path] <name> [command...]
         \\                                                Attach, creating unless --existing
         \\  watch <name>                              Watch an existing session (no input)
         \\  [r]un <name> [-d] [--vt] [command...]              Send command without attaching
@@ -558,7 +564,7 @@ fn help(io: std.Io) !void {
         \\  `zmx set` takes. A caller that creates and then labels in two steps
         \\  leaves an unlabelled session behind if it dies between them.
         \\  --existing requires a responsive session and cannot be combined
-        \\  with --labels.
+        \\  with --labels or --managed-watch-key-file.
         \\  --managed-watch-key-file <path> enables managed mode on newly created
         \\  sessions. The absolute path must name a 0600 file with 32 raw key bytes.
         \\
@@ -1141,6 +1147,7 @@ fn envGet(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const
 
     const key = if (single_kv.len > 0) single_kv else null;
     const payload = client.printEnvResolved(alloc, io, session_name, key) catch |err| {
+        if (err == error.ManagedSession) return err;
         printEnvError(io, session_name, err);
     };
     defer alloc.free(payload);
@@ -1193,6 +1200,7 @@ fn labelClear(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []c
     std.log.info("label clear session={s}", .{session_name});
 
     client.clearResolved(alloc, io, session_name) catch |err| {
+        if (err == error.ManagedSession) return err;
         printLabelError(io, session_name, err);
     };
 }
@@ -1255,13 +1263,16 @@ fn parseAttachArgs(argv: []const []const u8) AttachArgs {
             parsed.invalid_flag_combination = parsed.labels != null;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--managed-watch-key-file")) {
-            if (i + 1 >= argv.len or parsed.managed_watch_key_file != null) {
+        const key_flag = "--managed-watch-key-file";
+        const inline_key = std.mem.startsWith(u8, arg, key_flag ++ "=");
+        if (inline_key or std.mem.eql(u8, arg, key_flag)) {
+            if (!inline_key) i += 1;
+            const path = if (inline_key) arg[key_flag.len + 1 ..] else if (i < argv.len) argv[i] else "";
+            if (path.len == 0 or parsed.managed_watch_key_file != null) {
                 parsed.invalid_managed_watch_key_flag = true;
                 return parsed;
             }
-            i += 1;
-            parsed.managed_watch_key_file = argv[i];
+            parsed.managed_watch_key_file = path;
             continue;
         }
         if (std.mem.startsWith(u8, arg, labels_flag ++ "=")) {

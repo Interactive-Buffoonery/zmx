@@ -546,7 +546,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                             // A passive tail may be behind on output, but it
                             // still needs the one terminal task notification.
                             for (daemon.clients.items) |c| {
-                                if (!c.wants_output and (c.has_request or daemon.watch_verifier != null)) continue;
+                                if (!c.wants_output and (c.has_request or daemon.isManaged())) continue;
                                 ipc.appendMessage(gpa, &c.write_buf, .TaskComplete, &[_]u8{exit_code}) catch {};
                                 c.has_pending_output = true;
                             }
@@ -563,7 +563,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
                     // Broadcast data to subscribed clients.
                     for (daemon.clients.items) |client| {
-                        if (!client.receivesOutput(daemon.watch_verifier != null)) continue;
+                        if (!client.receivesOutput(daemon.isManaged())) continue;
                         ipc.appendMessage(gpa, &client.write_buf, .Output, buf[0..n]) catch |err| {
                             std.log.warn(
                                 "failed to buffer output for client err={s}",
@@ -620,6 +620,10 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                     client.has_request = true;
                     if (!daemon.allowsManagedRequest(client, msg.header.tag, msg.payload)) {
                         try ipc.appendMessage(gpa, &client.write_buf, .Unsupported, ipc.managed_refusal);
+                        // Older run and tail clients ignore Unsupported and wait for completion.
+                        if (msg.header.tag == .Run or msg.header.tag == .Tail) {
+                            try ipc.appendMessage(gpa, &client.write_buf, .TaskComplete, &.{1});
+                        }
                         client.has_pending_output = true;
                         continue;
                     }
@@ -1173,6 +1177,10 @@ pub const Daemon = struct {
         return size.rows > 0 and size.cols > 0 and size.rows <= 4096 and size.cols <= 4096;
     }
 
+    fn isManaged(self: *const Daemon) bool {
+        return self.watch_verifier != null;
+    }
+
     fn allowsManagedRequest(self: *const Daemon, client: *const Client, tag: ipc.Tag, payload: []const u8) bool {
         const verifier = self.watch_verifier orelse return true;
         return switch (tag) {
@@ -1222,7 +1230,8 @@ pub const Daemon = struct {
         }
         if (tag == .AttachRole) {
             if (client.role != .pending) return;
-            if (self.watch_verifier == null and (payload.len != 6 or payload[0] != 1)) return;
+            if (payload.len < 6) return;
+            if (!self.isManaged() and (payload.len != 6 or payload[0] != 1)) return;
             if (payload[1] != 1 and payload[1] != 2) return;
             const size = ipc.Resize{ .rows = std.mem.readInt(u16, payload[2..4], .little), .cols = std.mem.readInt(u16, payload[4..6], .little) };
             if (!validSize(size)) return;
@@ -1702,7 +1711,7 @@ pub const Daemon = struct {
         info.created_at = self.created_at;
         info.task_ended_at = self.task_ended_at orelse 0;
         info.task_exit_code = self.task_exit_code orelse 0;
-        info.managed = @intFromBool(self.watch_verifier != null);
+        info.managed = @intFromBool(self.isManaged());
         info.daemon_pid = @intCast(std.c.getpid());
 
         // Build command string from args, re-quoting args that contain
@@ -1880,7 +1889,7 @@ pub const Daemon = struct {
         self.setPwd(term);
         self.has_pty_output = true;
         for (self.clients.items) |client| {
-            if (!client.receivesOutput(self.watch_verifier != null)) continue;
+            if (!client.receivesOutput(self.isManaged())) continue;
             try ipc.appendMessage(gpa, &client.write_buf, .Output, payload);
             client.has_pending_output = true;
         }

@@ -133,19 +133,9 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
     signal.ignoreSigpipe();
     const cur_sesh = socket.getSeshNameFromEnv();
     if (cur_sesh.len > 0) {
-        var cfg = try Cfg.init(alloc, io);
-        defer cfg.deinit(alloc);
-        const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, cur_sesh);
-        defer alloc.free(socket_path);
-        const fd = try socket.sessionConnect(socket_path);
-        defer lib_posix.close(fd);
         const target_sesh = try socket.getSeshName(alloc, name);
         defer alloc.free(target_sesh);
-        ipc.send(fd, .Switch, target_sesh) catch |err| switch (err) {
-            error.BrokenPipe, error.ConnectionResetByPeer => return,
-            else => return err,
-        };
-        return;
+        return sendStandalone(alloc, io, cur_sesh, .Switch, target_sesh);
     }
 
     const sesh = try socket.getSeshName(alloc, name);
@@ -231,11 +221,8 @@ fn attachDaemon(
 
     const sesh = socket.getSeshNameFromEnv();
     if (sesh.len > 0) {
-        const current_path = try socket.getSocketPath(gpa, daemon.cfg.socket_dir, sesh);
-        defer gpa.free(current_path);
-        const fd = try socket.sessionConnect(current_path);
-        defer lib_posix.close(fd);
-        return ipc.send(fd, .Switch, daemon.session_name);
+        if (opts.managed_watch_key_file != null) return error.NestedManagedAttach;
+        return sendStandalone(gpa, io, sesh, .Switch, daemon.session_name);
     }
 
     if (!opts.existing_only) {
@@ -390,27 +377,7 @@ pub fn detach(alloc: Allocator, io: Io, name: []const u8) !void {
 
 /// Internal entry point for a literal session name already resolved by the caller.
 pub fn detachResolved(alloc: Allocator, io: Io, sesh: []const u8) !void {
-    signal.ignoreSigpipe();
-
-    var cfg = try Cfg.init(alloc, io);
-    defer cfg.deinit(alloc);
-
-    const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
-    defer alloc.free(socket_path);
-
-    var dir = try std.Io.Dir.openDirAbsolute(io, cfg.socket_dir, .{});
-    defer dir.close(io);
-
-    const fd = ipc.connectSession(socket_path) catch |err| {
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(io, dir, sesh);
-        return error.SessionUnresponsive;
-    };
-    defer lib_posix.close(fd);
-
-    ipc.send(fd, .DetachAll, "") catch |err| switch (err) {
-        error.BrokenPipe, error.ConnectionResetByPeer => return,
-        else => return err,
-    };
+    return sendStandalone(alloc, io, sesh, .DetachAll, "");
 }
 
 /// List all active sessions. Caller owns the returned slice and entries.
@@ -827,10 +794,20 @@ pub fn tail(alloc: Allocator, io: Io, names: []const []const u8, writer: ?*Io.Wr
 
 /// Send raw input bytes to a session's PTY (fire-and-forget, like `zmx send`).
 pub fn send(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !void {
-    signal.ignoreSigpipe();
+    return sendNamed(alloc, io, name, .Send, bytes);
+}
+
+fn sendNamed(alloc: Allocator, io: Io, name: []const u8, tag: ipc.Tag, bytes: []const u8) !void {
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
 
+    return sendStandalone(alloc, io, sesh, tag, bytes);
+}
+
+// Fire-and-forget requests have no acknowledgement. Check the same socket
+// before sending so a managed refusal cannot look like success.
+fn sendStandalone(alloc: Allocator, io: Io, sesh: []const u8, tag: ipc.Tag, bytes: []const u8) !void {
+    signal.ignoreSigpipe();
     var cfg = try Cfg.init(alloc, io);
     defer cfg.deinit(alloc);
 
@@ -847,7 +824,7 @@ pub fn send(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !void
     defer probe_result.deinit();
     if (probe_result.info.managed == 1) return error.ManagedSession;
 
-    ipc.send(probe_result.fd, .Send, bytes) catch |err| switch (err) {
+    ipc.send(probe_result.fd, tag, bytes) catch |err| switch (err) {
         error.ConnectionResetByPeer, error.BrokenPipe => return,
         else => return err,
     };
@@ -855,30 +832,7 @@ pub fn send(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !void
 
 /// Inject raw bytes directly into a session's display/scrollback (like `zmx print`).
 pub fn print(alloc: Allocator, io: Io, name: []const u8, bytes: []const u8) !void {
-    signal.ignoreSigpipe();
-    const sesh = try socket.getSeshName(alloc, name);
-    defer alloc.free(sesh);
-
-    var cfg = try Cfg.init(alloc, io);
-    defer cfg.deinit(alloc);
-
-    const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
-    defer alloc.free(socket_path);
-
-    var dir = try std.Io.Dir.openDirAbsolute(io, cfg.socket_dir, .{});
-    defer dir.close(io);
-
-    const probe_result = ipc.probeSession(alloc, socket_path) catch |err| {
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(io, dir, sesh);
-        return error.SessionUnresponsive;
-    };
-    defer probe_result.deinit();
-    if (probe_result.info.managed == 1) return error.ManagedSession;
-
-    ipc.send(probe_result.fd, .Output, bytes) catch |err| switch (err) {
-        error.ConnectionResetByPeer, error.BrokenPipe => return,
-        else => return err,
-    };
+    return sendNamed(alloc, io, name, .Output, bytes);
 }
 
 /// Write `content` to `remote_path` inside the session (like `zmx write`).

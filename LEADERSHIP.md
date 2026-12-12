@@ -189,3 +189,9 @@ connection receives PTY output only after native Init or successful Watch
 authentication. The supervisor owns its grants and closes the Watch connection
 on revocation. Same-user processes can still use native attach or access
 same-user files.
+
+Nested managed attach is rejected because a session switch carries only a name.
+For refused Run and Tail requests the daemon also sends TaskComplete with
+exit code 1 so older clients stop waiting. The previous tail CLI ignores
+that exit code and returns success. Older clients that never send a
+request receive no output. Use a matching CLI for accurate refusal messages.

@@ -69,7 +69,7 @@ def attach(binary, env, *args):
 
 
 def check_managed(binary, legacy, root, env):
-    key = secrets.token_hex(16).encode()
+    key = secrets.token_hex(12).encode() + b'\x00\xff' + secrets.token_bytes(6)
     key_path = root / 'key'
     key_path.touch(mode=0o600)
     key_path.write_bytes(key)
@@ -83,20 +83,26 @@ def check_managed(binary, legacy, root, env):
         assert refused.returncode != 0 and not (root / 'invalid').exists(), f'accepted key file mode {mode:o}'
     key_path.chmod(0o600)
 
-    with attach(binary, env, *options, '--labels', 'purpose=fixture', 'managed',
+    link = root / 'link'
+    link.symlink_to(key_path)
+    refused = subprocess.run([binary, 'create', '--managed-watch-key-file', str(link), 'invalid'],
+                             env=env, capture_output=True, timeout=5)
+    assert refused.returncode == 1 and not (root / 'invalid').exists(), 'accepted a symlink'
+
+    with attach(binary, env, f'--managed-watch-key-file={key_path}', '--labels', 'purpose=fixture', 'managed',
                 '/bin/sh', '-c', 'stty -echo; env; printf "MANAGED-READY\\n"; exec cat') as native:
         output = read_until(native, b'MANAGED-READY')
-        assert key not in output, 'watch key reached the pane environment'
+        assert key[:24] not in output, 'watch key reached the pane environment'
         # The daemon retains its launch key even if the supervisor removes the file.
         key_path.unlink()
         with Peer(path) as idle, Peer(path) as requests:
             info = requests.info(managed=1)
-            assert key not in info, 'watch key reached Info'
+            assert key[:24] not in info, 'watch key reached Info'
             shell_pid = struct.unpack_from('<i', info, 8)[0]
             daemon_pid = struct.unpack_from('<i', info, 548)[0]
             for pid in (native.pid, shell_pid, daemon_pid):
                 args = subprocess.check_output(['ps', '-o', 'command=', '-p', str(pid)], timeout=5)
-                assert key not in args, 'watch key reached a process argument'
+                assert key[:24] not in args, 'watch key reached a process argument'
 
             # Full exclusion list, including negotiation for synchronous write.
             for tag, payload in (
@@ -107,14 +113,25 @@ def check_managed(binary, legacy, root, env):
             ):
                 requests.send(tag, payload)
                 assert requests.receive(255) == b'managed-session', f'tag {tag} was not refused'
+                if tag in (9, 35):
+                    assert requests.receive(13) == b'\x01', 'legacy run or tail would wait forever'
             requests.send(18)
             assert requests.receive(21) == b'purpose=fixture'
 
             for args in (('send', 'managed', 'BLOCKED-CLI\n'), ('history', 'managed'),
+                         ('print', 'managed', 'BLOCKED-PRINT'), ('clear', 'managed'),
+                         ('run', 'managed', 'true'), ('print-env', 'managed'),
                          ('write', 'managed', str(root / 'blocked-write'))):
                 refused = subprocess.run([binary, *args], input=b'test', env=env,
                                          capture_output=True, timeout=4)
-                assert refused.returncode == 1 and b'MANAGED-READY' not in refused.stdout, args[0]
+                assert refused.returncode == 1 and not refused.stdout, args[0]
+                assert b'managed session' in refused.stderr, args[0]
+
+            for args in (('run', 'managed', 'true'), ('tail', 'managed')):
+                refused = subprocess.run([legacy, *args], env=env, capture_output=True, timeout=4)
+                # The old tail CLI discards the completion code. Both versions must exit promptly.
+                expected = 0 if legacy != binary and args[0] == 'tail' else 1
+                assert refused.returncode == expected and not refused.stdout, args
 
             watch = struct.pack('<BBHH', 1, 1, 24, 80)
             authenticated = struct.pack('<BBHH', 2, 1, 24, 80)
@@ -130,7 +147,7 @@ def check_managed(binary, legacy, root, env):
                 assert len(observer.receive(28)) == 20
                 snapshot = observer.receive(1)
                 assert b'MANAGED-READY' in snapshot and b'BLOCKED-' not in snapshot
-                assert key not in snapshot, 'watch key reached the snapshot'
+                assert key[:24] not in snapshot, 'watch key reached the snapshot'
 
                 native.stdin.write(b'MANAGED-LIVE\n')
                 native.stdin.flush()
@@ -144,10 +161,15 @@ def check_managed(binary, legacy, root, env):
         native.stdin.flush()
         assert native.wait(timeout=5) == 0
 
+    for args in (('detach',), ('attach', 'other')):
+        refused = subprocess.run([binary, *args], env=dict(env, ZMX_SESSION='managed'),
+                                 capture_output=True, timeout=4)
+        assert refused.returncode == 1 and b'managed' in refused.stderr.lower(), args
+
     with attach(legacy, env, '--existing', 'managed') as restored:
         assert b'MANAGED-LIVE' in read_until(restored, b'MANAGED-LIVE')
     for log in (root / 'logs').glob('*.log'):
-        assert key not in log.read_bytes(), 'watch key reached a log'
+        assert key[:24] not in log.read_bytes(), 'watch key reached a log'
 
 
 def check_standalone(binary, legacy, root, env):
@@ -157,6 +179,9 @@ def check_standalone(binary, legacy, root, env):
     path = root / 'standalone'
     with attach(binary, env, '--managed-watch-key-file', str(root / 'unused'), 'standalone') as native:
         read_until(native, b'STANDALONE-READY')
+        refused = subprocess.run([binary, 'attach', '--managed-watch-key-file', str(root / 'unused'), 'other'],
+                                 env=dict(env, ZMX_SESSION='standalone'), capture_output=True, timeout=4)
+        assert refused.returncode == 1 and not (root / 'other').exists(), 'nested managed attach switched'
         with Peer(path) as observer:
             observer.info(managed=0)
             observer.send(8, b'\x00')
@@ -179,7 +204,7 @@ def main(binary, legacy=None):
             check_managed(binary, legacy, root, env)
             check_standalone(binary, legacy, root, env)
         finally:
-            for name in ('managed', 'standalone', 'invalid', '--managed-watch-key-file'):
+            for name in ('managed', 'standalone', 'invalid', 'other', '--managed-watch-key-file'):
                 if (root / name).is_socket():
                     subprocess.run([binary, 'kill', name], env=env, capture_output=True, timeout=5)
     print('managed policy, Watch, key isolation, native reattach and standalone compatibility passed')
