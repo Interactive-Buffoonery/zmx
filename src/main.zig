@@ -414,6 +414,10 @@ fn mainImpl(init: std.process.Init) !void {
                 expect_daemon_pid = try parseKillExpectation(i32, io, session_name, args.next());
                 continue;
             }
+            // A misspelled check must not fall through to an unverified kill.
+            if (std.mem.startsWith(u8, session_name, "--expect-")) {
+                return printError(io, "unknown option: {s}", .{session_name});
+            }
             const m = try socket.parseSessionArg(gpa, session_name);
             try matchers.append(gpa, m);
         }

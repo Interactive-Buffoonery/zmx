@@ -493,14 +493,17 @@ pub fn killVerified(alloc: Allocator, io: Io, sesh: []const u8, expect: KillExpe
     };
     if (!expect.matches(info)) return error.IdentityChanged;
 
-    ipc.send(fd, .Kill, "") catch |err| switch (err) {
-        error.BrokenPipe, error.ConnectionResetByPeer => return,
-        else => return err,
-    };
-    var drain: [256]u8 = undefined;
+    ipc.send(fd, .Kill, "") catch return error.SessionUnresponsive;
+    // The daemon announces its end before it exits. A detach notice, or a
+    // close with no notice, means the Kill may not have been handled.
     while (true) {
-        const n = lib_posix.read(fd, &drain) catch break;
-        if (n == 0) break;
+        if ((buffer.read(fd) catch return error.SessionUnresponsive) == 0) return error.SessionUnresponsive;
+        while (buffer.next()) |msg| {
+            if (msg.header.tag != .SessionEnd or msg.payload.len != @sizeOf(ipc.SessionEnd)) continue;
+            const end = std.mem.bytesToValue(ipc.SessionEnd, msg.payload[0..@sizeOf(ipc.SessionEnd)]);
+            if (end.reason == .detached) return error.SessionUnresponsive;
+            return;
+        }
     }
 }
 

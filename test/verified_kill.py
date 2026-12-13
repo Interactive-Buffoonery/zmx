@@ -79,6 +79,18 @@ def main(binary):
             assert b'identity changed' in refused.stderr, refused.stderr
             assert alive(new['daemon_pid']) and path.is_socket(), 'replacement daemon was ended'
 
+            # Each approved field is checked on its own.
+            refused = verified_kill(binary, env, 'swap', {**new, 'daemon_pid': old['daemon_pid']})
+            assert refused.returncode == IDENTITY_CHANGED, refused
+            assert alive(new['daemon_pid']), 'daemon pid was not checked'
+
+            # A misspelled check is an error, not a plain kill.
+            refused = subprocess.run([binary, 'kill', 'swap', f"--expect-pid={new['pid']}",
+                                      f"--expect-created={new['created']}"],
+                                     env=env, capture_output=True, timeout=5)
+            time.sleep(1)
+            assert refused.returncode != 0 and alive(new['daemon_pid']), refused
+
             # Any other connection counts as an attached client.
             with socket.socket(socket.AF_UNIX) as attached:
                 attached.connect(str(path))
