@@ -496,7 +496,12 @@ pub fn killVerified(alloc: Allocator, io: Io, sesh: []const u8, expect: KillExpe
     ipc.send(fd, .Kill, "") catch return error.SessionUnresponsive;
     // The daemon announces its end before it exits. A detach notice, or a
     // close with no notice, means the Kill may not have been handled.
+    const end_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 2000;
     while (true) {
+        const remaining = end_deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (remaining <= 0) return error.SessionUnresponsive;
+        const ready = lib_posix.poll(&polls, @intCast(remaining)) catch return error.SessionUnresponsive;
+        if (ready == 0) return error.SessionUnresponsive;
         if ((buffer.read(fd) catch return error.SessionUnresponsive) == 0) return error.SessionUnresponsive;
         while (buffer.next()) |msg| {
             if (msg.header.tag != .SessionEnd or msg.payload.len != @sizeOf(ipc.SessionEnd)) continue;
