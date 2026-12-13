@@ -456,6 +456,8 @@ pub const KillExpectation = struct {
 /// connection, so the Kill cannot reach a daemon that replaced the approved
 /// one under the same name. Never deletes a socket: one that cannot be
 /// verified may belong to a live replacement.
+/// `no_clients` is checked against the Info reply only: the daemon does not
+/// recheck it, so a client that attaches after that reply is still killed.
 pub fn killVerified(alloc: Allocator, io: Io, sesh: []const u8, expect: KillExpectation) !void {
     signal.ignoreSigpipe();
 
