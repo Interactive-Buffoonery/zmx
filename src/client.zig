@@ -522,6 +522,14 @@ test "kill expectation compares every approved field" {
     changed = info;
     changed.clients_len = 1;
     try std.testing.expect(!expect.matches(changed));
+
+    const lenient: KillExpectation = .{ .pid = 41, .created_at = 1700000000 };
+    changed = info;
+    changed.daemon_pid = 99;
+    try std.testing.expect(lenient.matches(changed));
+    changed = info;
+    changed.clients_len = 1;
+    try std.testing.expect(lenient.matches(changed));
 }
 
 fn skipCommandEcho(bytes: []const u8, first_line: *bool) []const u8 {

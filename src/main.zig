@@ -597,6 +597,7 @@ fn help(io: std.Io) !void {
         \\  [k]ill <name>... [--force]                  Kill session and all attached clients
         \\  [k]ill <name> --expect-pid P --expect-created E [--expect-daemon-pid D] [--expect-no-clients]
         \\                                              Kill only if the daemon still matches (exit 3 if not)
+        \\                                              With these, --force only exits 0 for a missing session; never deletes a socket
         \\  [hi]story <name> [--vt|--html] [--screen|--scrollback]  Output session scrollback
         \\  cwd <name>                                  Print active terminal job cwd
         \\  [w]ait <name>...                            Wait for session tasks to complete
