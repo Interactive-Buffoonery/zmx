@@ -439,6 +439,91 @@ pub fn killResolved(alloc: Allocator, io: Io, sesh: []const u8, opts: KillOption
     return .killed;
 }
 
+pub const KillExpectation = struct {
+    pid: i32,
+    created_at: u64,
+    daemon_pid: ?i32 = null,
+    no_clients: bool = false,
+
+    fn matches(self: KillExpectation, info: ipc.Info) bool {
+        if (info.pid != self.pid or info.created_at != self.created_at) return false;
+        if (self.daemon_pid) |daemon_pid| if (info.daemon_pid != daemon_pid) return false;
+        return !self.no_clients or info.clients_len == 0;
+    }
+};
+
+/// Kill only the daemon the caller approved. Info and Kill share one
+/// connection, so the Kill cannot reach a daemon that replaced the approved
+/// one under the same name. Never deletes a socket: one that cannot be
+/// verified may belong to a live replacement.
+pub fn killVerified(alloc: Allocator, io: Io, sesh: []const u8, expect: KillExpectation) !void {
+    signal.ignoreSigpipe();
+
+    var cfg = try Cfg.init(alloc, io);
+    defer cfg.deinit(alloc);
+
+    const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
+    defer alloc.free(socket_path);
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, cfg.socket_dir, .{});
+    defer dir.close(io);
+    if (!try socket.sessionExists(io, dir, sesh)) return error.SessionNotFound;
+
+    const fd = ipc.connectSession(socket_path) catch return error.SessionUnresponsive;
+    defer lib_posix.close(fd);
+
+    ipc.send(fd, .Info, "") catch return error.SessionUnresponsive;
+    var buffer = try ipc.SocketBuffer.init(alloc);
+    defer buffer.deinit();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 1000;
+    var polls = [_]lib_posix.pollfd{.{ .fd = fd, .events = lib_posix.POLL.IN, .revents = 0 }};
+    const info = wait: while (true) {
+        const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (remaining <= 0) return error.SessionUnresponsive;
+        const ready = lib_posix.poll(&polls, @intCast(remaining)) catch return error.SessionUnresponsive;
+        if (ready == 0) return error.SessionUnresponsive;
+        if ((buffer.read(fd) catch return error.SessionUnresponsive) == 0) return error.SessionUnresponsive;
+        while (buffer.next()) |msg| {
+            if (msg.header.tag != .Info) continue;
+            if (msg.payload.len != @sizeOf(ipc.Info)) return error.SessionUnresponsive;
+            break :wait std.mem.bytesToValue(ipc.Info, msg.payload[0..@sizeOf(ipc.Info)]);
+        }
+    };
+    if (!expect.matches(info)) return error.IdentityChanged;
+
+    ipc.send(fd, .Kill, "") catch |err| switch (err) {
+        error.BrokenPipe, error.ConnectionResetByPeer => return,
+        else => return err,
+    };
+    var drain: [256]u8 = undefined;
+    while (true) {
+        const n = lib_posix.read(fd, &drain) catch break;
+        if (n == 0) break;
+    }
+}
+
+test "kill expectation compares every approved field" {
+    var info = std.mem.zeroes(ipc.Info);
+    info.pid = 41;
+    info.created_at = 1700000000;
+    info.daemon_pid = 40;
+    const expect: KillExpectation = .{ .pid = 41, .created_at = 1700000000, .daemon_pid = 40, .no_clients = true };
+    try std.testing.expect(expect.matches(info));
+
+    var changed = info;
+    changed.pid = 42;
+    try std.testing.expect(!expect.matches(changed));
+    changed = info;
+    changed.created_at += 1;
+    try std.testing.expect(!expect.matches(changed));
+    changed = info;
+    changed.daemon_pid = 0;
+    try std.testing.expect(!expect.matches(changed));
+    changed = info;
+    changed.clients_len = 1;
+    try std.testing.expect(!expect.matches(changed));
+}
+
 fn skipCommandEcho(bytes: []const u8, first_line: *bool) []const u8 {
     if (!first_line.*) return bytes;
     const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse return bytes[bytes.len..];

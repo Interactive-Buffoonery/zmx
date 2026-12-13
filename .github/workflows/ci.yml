@@ -46,5 +46,8 @@ jobs:
       - name: Managed session regression
         run: python3 -B test/managed_session.py zig-out/bin/zmx
 
+      - name: Verified kill regression
+        run: python3 -B test/verified_kill.py zig-out/bin/zmx
+
       - name: PR automation tests
         run: node --test .github/scripts/test/*.test.mjs
