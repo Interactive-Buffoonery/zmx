@@ -386,6 +386,10 @@ fn mainImpl(init: std.process.Init) !void {
             matchers.deinit(gpa);
         }
         var force = false;
+        var expect_pid: ?i32 = null;
+        var expect_created: ?u64 = null;
+        var expect_daemon_pid: ?i32 = null;
+        var expect_no_clients = false;
         while (args.next()) |session_name| {
             if (std.mem.eql(u8, session_name, "--help") or std.mem.eql(u8, session_name, "-h")) {
                 return help(io);
@@ -394,11 +398,58 @@ fn mainImpl(init: std.process.Init) !void {
                 force = true;
                 continue;
             }
+            if (std.mem.eql(u8, session_name, "--expect-no-clients")) {
+                expect_no_clients = true;
+                continue;
+            }
+            if (std.mem.eql(u8, session_name, "--expect-pid")) {
+                expect_pid = try parseKillExpectation(i32, io, session_name, args.next());
+                continue;
+            }
+            if (std.mem.eql(u8, session_name, "--expect-created")) {
+                expect_created = try parseKillExpectation(u64, io, session_name, args.next());
+                continue;
+            }
+            if (std.mem.eql(u8, session_name, "--expect-daemon-pid")) {
+                expect_daemon_pid = try parseKillExpectation(i32, io, session_name, args.next());
+                continue;
+            }
+            // A misspelled check must not fall through to an unverified kill.
+            if (std.mem.startsWith(u8, session_name, "--expect-")) {
+                return printError(io, "unknown option: {s}", .{session_name});
+            }
             const m = try socket.parseSessionArg(gpa, session_name);
             try matchers.append(gpa, m);
         }
         if (matchers.items.len == 0) {
             return printError(io, "session name required", .{});
+        }
+        if (expect_pid != null or expect_created != null or expect_daemon_pid != null or expect_no_clients) {
+            if (expect_pid == null or expect_created == null) {
+                return printError(io, "--expect-pid and --expect-created are both required", .{});
+            }
+            if (matchers.items.len != 1 or matchers.items[0].is_prefix) {
+                return printError(io, "verified kill needs exactly one session name", .{});
+            }
+            const name = matchers.items[0].name;
+            std.log.info("verified kill session={s}", .{name});
+            client.killVerified(gpa, io, name, .{
+                .pid = expect_pid.?,
+                .created_at = expect_created.?,
+                .daemon_pid = expect_daemon_pid,
+                .no_clients = expect_no_clients,
+            }) catch |err| switch (err) {
+                error.SessionNotFound => if (!force) return printError(io, "session not found: {s}", .{name}),
+                error.IdentityChanged => {
+                    var buf: [512]u8 = undefined;
+                    var w = std.Io.File.stderr().writer(io, &buf);
+                    w.interface.print("error: identity changed for session={s}; not killed\n", .{name}) catch {};
+                    w.interface.flush() catch {};
+                    std.process.exit(kill_identity_changed_exit);
+                },
+                else => return printError(io, "failed to kill session={s}: {s}", .{ name, @errorName(err) }),
+            };
+            return;
         }
         const sessions = try zmx.list(gpa, io);
         defer {
@@ -548,6 +599,10 @@ fn help(io: std.Io) !void {
         \\  [cl]ear <name>                              Clear all session labels
         \\  print-env [-s] <name> [key]                 Print tracked environment variables
         \\  [k]ill <name>... [--force]                  Kill session and all attached clients
+        \\  [k]ill <name> --expect-pid P --expect-created E [--expect-daemon-pid D] [--expect-no-clients]
+        \\                                              Kill only if the daemon still matches (exit 3 if not)
+        \\                                              With these, --force only exits 0 for a missing session; never deletes a socket
+        \\                                              --expect-no-clients is checked once, just before the kill is sent
         \\  [hi]story <name> [--vt|--html] [--screen|--scrollback]  Output session scrollback
         \\  cwd <name>                                  Print active terminal job cwd
         \\  [w]ait <name>...                            Wait for session tasks to complete
@@ -952,6 +1007,14 @@ fn detachAll(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg) !void {
         error.BrokenPipe, error.ConnectionResetByPeer => return,
         else => return err,
     };
+}
+
+/// Exit status when a verified kill finds a different daemon than approved.
+const kill_identity_changed_exit = 3;
+
+fn parseKillExpectation(comptime T: type, io: std.Io, flag: []const u8, value: ?[]const u8) !T {
+    const text = value orelse return printError(io, "{s} requires a value", .{flag});
+    return std.fmt.parseInt(T, text, 10) catch printError(io, "invalid {s} value: {s}", .{ flag, text });
 }
 
 fn kill(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const u8, force: bool) !void {
