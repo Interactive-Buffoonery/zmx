@@ -1096,7 +1096,8 @@ fn reportedCwd(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []
     defer alloc.free(payload);
     if (payload.len != @sizeOf(ipc.Info)) return error.InfoSizeMismatch;
     const info = std.mem.bytesToValue(ipc.Info, payload[0..@sizeOf(ipc.Info)]);
-    if (info.cwd_len > info.cwd.len) return error.CwdResponseOverflow;
+    // Info clips overlong reports to the field width without an overflow bit.
+    if (info.cwd_len >= info.cwd.len) return error.CwdResponseOverflow;
     try std.Io.File.stdout().writeStreamingAll(io, info.cwd[0..info.cwd_len]);
 }
 

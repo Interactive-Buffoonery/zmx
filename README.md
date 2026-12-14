@@ -23,7 +23,8 @@
 >   sessions without scraping the PTY.
 > - **Reported directory** — `zmx reported-cwd <name>` prints the last OSC 7
 >   directory from that daemon without a trailing newline. This can differ
->   from the local foreground job’s directory during SSH.
+>   from the local foreground job’s directory during SSH. Reports of 256
+>   bytes or longer are rejected because the daemon may have clipped them.
 > - **Slow attachments** — a subscriber that falls more than 8 MiB behind
 >   live output disconnects. Reattach to replay retained scrollback. The
 >   initial replay does not count toward the live output limit.
