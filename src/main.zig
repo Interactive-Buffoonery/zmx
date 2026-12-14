@@ -199,7 +199,10 @@ fn mainImpl(init: std.process.Init) !void {
         defer gpa.free(session);
         const path = try socket.getSocketPath(gpa, cfg.socket_dir, session);
         defer gpa.free(path);
-        return loop.watchSession(gpa, io, path);
+        return loop.watchSession(gpa, io, path) catch |err| switch (err) {
+            error.WatchInterrupted => printError(io, "watch disconnected before session end. Run watch again to reconnect.", .{}),
+            else => return err,
+        };
     } else if (create_only or std.mem.eql(u8, cmd, "attach") or std.mem.eql(u8, cmd, "a")) {
         var session_args: std.ArrayList([]const u8) = .empty;
         defer session_args.deinit(gpa);

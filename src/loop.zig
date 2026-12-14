@@ -330,9 +330,13 @@ pub fn watchSession(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void 
         if (!accepted and remaining <= 0) return error.WatchUnsupported;
         const ready = try lib_posix.poll(&polls, if (accepted) -1 else @intCast(@min(remaining, 50)));
         if (ready == 0) continue;
-        if (try buffer.read(fd) == 0) {
+        const count = buffer.read(fd) catch |err| {
+            if (accepted and (err == error.ConnectionResetByPeer or err == error.BrokenPipe)) return error.WatchInterrupted;
+            return err;
+        };
+        if (count == 0) {
             if (!accepted) return error.WatchUnsupported;
-            return;
+            return error.WatchInterrupted;
         }
         while (buffer.next()) |msg| {
             switch (msg.header.tag) {
@@ -362,6 +366,7 @@ pub fn watchSession(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void 
                 },
                 .SessionEnd => {
                     if (!accepted) return error.WatchUnsupported;
+                    if (msg.payload.len != @sizeOf(ipc.SessionEnd)) return error.WatchInterrupted;
                     return;
                 },
                 .Unsupported => if (ipc.isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession,
