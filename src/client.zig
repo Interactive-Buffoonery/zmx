@@ -163,7 +163,7 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
         if (stdin_is_tty) {
             _ = cross.tcsetattr(lib_posix.STDIN_FILENO, cross.TCSAFLUSH, &orig_termios);
         }
-        _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
+        restoreTerminalOutput(restore_seq);
     }
 
     if (stdin_is_tty) {
@@ -181,6 +181,7 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
 
     const env_str = opts.tracked_env orelse "";
     const looper = try loop.clientLoop(client_sock, env_str, opts.status_config, sesh, io);
+    if (looper.lost_connection) reportDisconnect(alloc, io, opts.status_config, sesh, socket_path, probe);
     switch (looper.kind) {
         .detach => return,
         .switch_session => {
@@ -192,13 +193,41 @@ fn attachClientOnly(alloc: Allocator, io: Io, name: []const u8, opts: AttachOpti
                 if (stdin_is_tty) {
                     _ = cross.tcsetattr(lib_posix.STDIN_FILENO, cross.TCSAFLUSH, &orig_termios);
                 }
-                _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
+                restoreTerminalOutput(restore_seq);
                 var new_opts = opts;
                 new_opts.labels = null;
                 return attachClientOnly(alloc, io, target_name, new_opts);
             }
         },
     }
+}
+
+// The event loop has restored the original file flags. A final reset
+// must not block forever on the same full pipe that caused an eviction.
+fn restoreTerminalOutput(sequence: []const u8) void {
+    const fd = lib_posix.STDOUT_FILENO;
+    const flags = lib_posix.fcntl(fd, lib_posix.F.GETFL, 0) catch return;
+    _ = lib_posix.fcntl(fd, lib_posix.F.SETFL, flags | lib_posix.O_NONBLOCK) catch return;
+    defer _ = lib_posix.fcntl(fd, lib_posix.F.SETFL, flags) catch {};
+    _ = lib_posix.write(fd, sequence) catch {};
+}
+
+// A slow reader may lose only its attachment. Reconnect without charging
+// the crash budget only when the original daemon still answers.
+fn reportDisconnect(alloc: std.mem.Allocator, io: std.Io, cfg: status.StatusConfig, name: []const u8, path: []const u8, original: ?ipc.SessionProbeResult) void {
+    if (cfg.path == null or cfg.token == null) return;
+    var reason: ipc.SessionEndReason = .unknown;
+    if (original) |before| {
+        if (ipc.probeSession(alloc, path)) |after| {
+            defer after.deinit();
+            if (before.info.daemon_pid > 0 and before.info.daemon_pid == after.info.daemon_pid and before.info.created_at == after.info.created_at) {
+                reason = .detached;
+            }
+        } else |_| {}
+    }
+    status.StatusFile.emitSessionEnd(alloc, cfg, reason.statusString(), 0, name, @intCast(std.Io.Timestamp.now(io, .real).toSeconds())) catch |err| {
+        std.log.warn("failed to report disconnect: {s}", .{@errorName(err)});
+    };
 }
 
 fn attachDaemon(
@@ -278,7 +307,7 @@ fn attachDaemon(
             _ = cross.tcsetattr(lib_posix.STDIN_FILENO, cross.TCSAFLUSH, &orig_termios);
         }
         // Reset terminal modes on detach
-        _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
+        restoreTerminalOutput(restore_seq);
     }
 
     if (stdin_is_tty) {
@@ -305,6 +334,7 @@ fn attachDaemon(
     _ = try lib_posix.write(lib_posix.STDOUT_FILENO, clear_seq);
 
     const looper = try loop.clientLoop(client_sock, opts.tracked_env orelse "", opts.status_config, daemon.session_name, io);
+    if (looper.lost_connection) reportDisconnect(gpa, io, opts.status_config, daemon.session_name, daemon.socket_path, identity);
     switch (looper.kind) {
         .detach => return,
         .switch_session => {
@@ -315,7 +345,7 @@ fn attachDaemon(
                     _ = cross.tcsetattr(lib_posix.STDIN_FILENO, cross.TCSAFLUSH, &orig_termios);
                 }
                 // Reset terminal modes when switching sessions
-                _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
+                restoreTerminalOutput(restore_seq);
 
                 const target_path = socket.getSocketPath(
                     gpa,
@@ -618,7 +648,7 @@ fn tailInternal(
                 };
                 if (n == 0) {
                     if (task_complete_code) |exit_code| return exit_code;
-                    return 0;
+                    return if (mode == .tail) 0 else 1;
                 }
 
                 while (read_buf.next()) |msg| {
@@ -685,7 +715,9 @@ fn tailInternal(
 
         for (poll_fds.items) |poll_fd| {
             if (poll_fd.revents & (lib_posix.POLL.HUP | lib_posix.POLL.ERR | lib_posix.POLL.NVAL) != 0) {
-                return 0;
+                // A final TaskComplete can still be queued behind readable output.
+                if (poll_fd.revents & lib_posix.POLL.IN != 0) continue;
+                return if (mode == .tail) 0 else 1;
             }
         }
     }

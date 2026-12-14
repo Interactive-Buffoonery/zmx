@@ -178,6 +178,13 @@ fn mainImpl(init: std.process.Init) !void {
         const sesh = try socket.resolveSessionOrEnv(gpa, io, if (session_name != null) raw_name else null);
         defer gpa.free(sesh);
         return history(gpa, io, &cfg, sesh, format, scrollback_rows);
+    } else if (std.mem.eql(u8, cmd, "reported-cwd")) {
+        const name = args.next() orelse return error.SessionNameRequired;
+        if (detectHelp(name)) return help(io);
+        if (args.next() != null) return error.UnexpectedArgument;
+        const sesh = try socket.getSeshName(gpa, name);
+        defer gpa.free(sesh);
+        return reportedCwd(gpa, io, &cfg, sesh);
     } else if (std.mem.eql(u8, cmd, "cwd")) {
         const session_name = args.next() orelse return error.SessionNameRequired;
         if (detectHelp(session_name)) return help(io);
@@ -605,6 +612,7 @@ fn help(io: std.Io) !void {
         \\                                              --expect-no-clients is checked once, just before the kill is sent
         \\  [hi]story <name> [--vt|--html] [--screen|--scrollback]  Output session scrollback
         \\  cwd <name>                                  Print active terminal job cwd
+        \\  reported-cwd <name>                         Print the last reported OSC 7 directory
         \\  [w]ait <name>...                            Wait for session tasks to complete
         \\  [t]ail <name>...                            Follow session output
         \\  [c]ompletions <shell>                       Shell completions (bash, zsh, fish, nu, yash)
@@ -1079,6 +1087,18 @@ fn labelGet(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []con
     var stdout = std.Io.File.stdout().writer(io, &buf);
     try stdout.interface.print("{s}", .{val});
     try stdout.interface.flush();
+}
+
+fn reportedCwd(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const u8) !void {
+    const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, session_name);
+    defer alloc.free(socket_path);
+    const payload = try ipc.roundTripForTag(alloc, socket_path, .Info, "", .Info);
+    defer alloc.free(payload);
+    if (payload.len != @sizeOf(ipc.Info)) return error.InfoSizeMismatch;
+    const info = std.mem.bytesToValue(ipc.Info, payload[0..@sizeOf(ipc.Info)]);
+    // Info clips overlong reports to the field width without an overflow bit.
+    if (info.cwd_len >= info.cwd.len) return error.CwdResponseOverflow;
+    try std.Io.File.stdout().writeStreamingAll(io, info.cwd[0..info.cwd_len]);
 }
 
 fn cwdCommand(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const u8) !void {
