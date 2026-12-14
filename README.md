@@ -108,10 +108,10 @@ retried. See [the reconnect regression](test/reconnect.py).
 `watch <name>` opens a read-only attachment to an existing session. It
 requires positive acceptance within one second, prints raw PTY output to
 stdout and authority updates to stderr, and exits on Ctrl-C. A normal session
-end exits with status 0. If the stream disconnects early, including when a
-slow reader falls more than 8 MiB behind, watch exits with status 1. Run
-the command again to reconnect and receive a fresh snapshot. See
-[LEADERSHIP.md](LEADERSHIP.md) for the handshake.
+end exits with status 0. Watch exits with status 1 if the stream disconnects
+early, including after an explicit detach or when a slow reader falls more
+than 8 MiB behind. Run the command again to reconnect and receive a fresh
+snapshot. See [LEADERSHIP.md](LEADERSHIP.md) for the handshake.
 
 ### List output
 

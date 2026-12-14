@@ -367,6 +367,10 @@ pub fn watchSession(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void 
                 .SessionEnd => {
                     if (!accepted) return error.WatchUnsupported;
                     if (msg.payload.len != @sizeOf(ipc.SessionEnd)) return error.WatchInterrupted;
+                    // Detach ends the subscription while the session keeps running.
+                    const reason = msg.payload[@offsetOf(ipc.SessionEnd, "reason")];
+                    if (reason != @backingInt(ipc.SessionEndReason.shell_exit) and
+                        reason != @backingInt(ipc.SessionEndReason.daemon_died)) return error.WatchInterrupted;
                     return;
                 },
                 .Unsupported => if (ipc.isManagedRefusal(msg.header.tag, msg.payload)) return error.ManagedSession,

@@ -74,9 +74,17 @@ def check(binary):
                 assert reasons == ['detached'], reasons
                 peer = watch()
                 await_ready(peer, b'AFTERBURST')
+                subprocess.run([binary, 'detach'], env=dict(env, ZMX_SESSION='flow'),
+                               check=True, capture_output=True, timeout=5)
+                _, errors = peer.communicate(timeout=5)
+                assert peer.returncode == 1 and b'reconnect' in errors, (peer.returncode, errors)
+                print('PASS explicit detach interrupted the watcher')
+                peer = watch()
+                await_ready(peer, b'AFTERBURST')
                 (root / 'quit').touch()
                 final, errors = peer.communicate(timeout=5)
                 assert peer.returncode == 0 and b'DONE' in final, (peer.returncode, errors)
+                wait(lambda: not (root / 'flow').exists())
                 print('PASS interrupted Watch failed, reconnect delivered final output and exited cleanly')
                 print('PASS stalled Watch and attach evicted, same daemon available for reconnect')
             finally:
@@ -89,7 +97,8 @@ def check(binary):
                 os.close(master)
                 os.close(slave)
         finally:
-            subprocess.run([binary, 'kill', 'flow'], env=env, capture_output=True, timeout=10)
+            if b'name=flow' in run('list'):
+                run('kill', 'flow')
 
 
 if __name__ == '__main__':
