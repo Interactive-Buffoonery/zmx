@@ -30,7 +30,7 @@ def check(binary):
             'printf FLOWREADY; await_file "$1/go"; '
             'dd if=/dev/zero bs=65536 count=192 2>/dev/null; '
             'printf "\\033]7;file://remote.example/after\\007"; '
-            'touch "$1/finished"; await_file "$1/quit"; printf DONE', 'fixture', tmp)
+            'printf AFTERBURST; touch "$1/finished"; await_file "$1/quit"; printf DONE', 'fixture', tmp)
         try:
             status = root / 'flow.jsonl'
             status.touch(mode=0o600)
@@ -45,7 +45,7 @@ def check(binary):
                 return subprocess.Popen([binary, 'watch', 'flow'], env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-            def await_ready(process):
+            def await_ready(process, marker=b'FLOWREADY'):
                 output = bytearray()
 
                 def ready():
@@ -53,7 +53,7 @@ def check(binary):
                         chunk = os.read(process.stdout.fileno(), 65536)
                         assert chunk, 'client exited before the initial snapshot'
                         output.extend(chunk)
-                    return b'FLOWREADY' in output
+                    return marker in output
 
                 wait(ready)
 
@@ -73,7 +73,7 @@ def check(binary):
                 reasons = [e['reason'] for e in events if e['event'] == 'session-end']
                 assert reasons == ['detached'], reasons
                 peer = watch()
-                await_ready(peer)
+                await_ready(peer, b'AFTERBURST')
                 (root / 'quit').touch()
                 final, errors = peer.communicate(timeout=5)
                 assert peer.returncode == 0 and b'DONE' in final, (peer.returncode, errors)
