@@ -1308,6 +1308,9 @@ pub const Daemon = struct {
             const size = ipc.Resize{ .rows = std.mem.readInt(u16, payload[2..4], .little), .cols = std.mem.readInt(u16, payload[4..6], .little) };
             if (!validSize(size)) return;
             if (payload[1] == 2) try self.reserveCreationResize(gpa, client);
+            // A Tail subscriber can still have a pending role. Its queued
+            // history already has a separate allowance.
+            const initial_attach = !client.wants_output;
             client.role = if (payload[1] == 1) .watch else .interactive;
             client.wants_output = true;
             client.requested = size;
@@ -1320,7 +1323,7 @@ pub const Daemon = struct {
             if (util.serializeTerminalState(gpa, term, client.requested.rows, client.requested.cols)) |snapshot| {
                 defer gpa.free(snapshot);
                 try ipc.appendMessage(gpa, &client.write_buf, .Output, snapshot);
-                client.replay_remaining = client.pendingOutput().len;
+                if (initial_attach) client.replay_remaining = client.pendingOutput().len;
             }
             return;
         }
