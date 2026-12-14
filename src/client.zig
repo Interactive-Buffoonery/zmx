@@ -618,7 +618,7 @@ fn tailInternal(
                 };
                 if (n == 0) {
                     if (task_complete_code) |exit_code| return exit_code;
-                    return 0;
+                    return if (mode == .tail) 0 else 1;
                 }
 
                 while (read_buf.next()) |msg| {
@@ -685,7 +685,9 @@ fn tailInternal(
 
         for (poll_fds.items) |poll_fd| {
             if (poll_fd.revents & (lib_posix.POLL.HUP | lib_posix.POLL.ERR | lib_posix.POLL.NVAL) != 0) {
-                return 0;
+                // A final TaskComplete can still be queued behind readable output.
+                if (poll_fd.revents & lib_posix.POLL.IN != 0) continue;
+                return if (mode == .tail) 0 else 1;
             }
         }
     }

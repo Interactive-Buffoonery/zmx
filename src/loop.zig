@@ -90,6 +90,12 @@ pub fn clientLoop(
     _ = try lib_posix.fcntl(stdin_fd, lib_posix.F.SETFL, stdin_orig_flags | lib_posix.O_NONBLOCK);
     defer _ = lib_posix.fcntl(stdin_fd, lib_posix.F.SETFL, stdin_orig_flags) catch {};
 
+    // stdout may be a separate pipe rather than the same terminal as stdin.
+    const stdout_fd = lib_posix.STDOUT_FILENO;
+    const stdout_flags = try lib_posix.fcntl(stdout_fd, lib_posix.F.GETFL, 0);
+    _ = try lib_posix.fcntl(stdout_fd, lib_posix.F.SETFL, stdout_flags | lib_posix.O_NONBLOCK);
+    defer _ = lib_posix.fcntl(stdout_fd, lib_posix.F.SETFL, stdout_flags) catch {};
+
     const detach_key_disabled = util.isDetachKeyDisabled();
     var saw_session_end = false;
 
@@ -261,8 +267,11 @@ pub fn clientLoop(
             }
         }
 
+        if (poll_fds.items.len > 3 and poll_fds.items[3].revents & (lib_posix.POLL.HUP | lib_posix.POLL.ERR | lib_posix.POLL.NVAL) != 0) {
+            return error.BrokenPipe;
+        }
         const unwritten = stdout_buf.items[stdout_offset..];
-        if (unwritten.len > 0) {
+        if (unwritten.len > 0 and poll_fds.items.len > 3 and poll_fds.items[3].revents & lib_posix.POLL.OUT != 0) {
             const n = lib_posix.write(lib_posix.STDOUT_FILENO, unwritten) catch |err| blk: {
                 if (err == error.WouldBlock) break :blk 0;
                 return err;
@@ -797,6 +806,8 @@ pub const Client = struct {
     write_buf: std.ArrayList(u8),
     write_offset: usize = 0,
     replay_remaining: usize = 0,
+    history_start: usize = 0,
+    history_end: usize = 0,
     env_str: ?[]u8 = null,
 
     pub fn deinit(self: *Client, gpa: std.mem.Allocator) void {
@@ -812,6 +823,8 @@ pub const Client = struct {
 
     fn consumeOutput(self: *Client, count: usize) void {
         self.replay_remaining -|= count;
+        self.history_start -|= count;
+        self.history_end -|= count;
         self.write_offset += count;
         if (self.write_offset >= self.pendingOutput().len) {
             self.write_buf.replaceRangeAssumeCapacity(0, self.write_offset, &.{});
@@ -822,7 +835,8 @@ pub const Client = struct {
     // An initial scrollback snapshot can exceed the live stream budget.
     // Exempt its remaining prefix only until those bytes reach the socket.
     fn overOutputBudget(self: *const Client) bool {
-        return self.wants_output and self.pendingOutput().len - self.replay_remaining > 8 * 1024 * 1024;
+        const history_remaining = self.history_end - self.history_start;
+        return self.wants_output and self.pendingOutput().len - self.replay_remaining - history_remaining > 8 * 1024 * 1024;
     }
 
     fn receivesOutput(self: *const Client, is_managed: bool) bool {
@@ -1807,7 +1821,14 @@ pub const Daemon = struct {
         self.setPwd(term);
         if (util.serializeTerminal(gpa, term, format)) |output| {
             defer gpa.free(output);
+            const start = client.pendingOutput().len;
             try ipc.appendMessage(gpa, &client.write_buf, .History, output);
+            // Exempt one solicited response without exempting live bytes
+            // queued before it or allowing pipelined requests to grow forever.
+            if (client.wants_output and client.history_end == 0 and output.len <= ipc.MAX_PAYLOAD_LEN) {
+                client.history_start = start;
+                client.history_end = client.pendingOutput().len;
+            }
             client.has_pending_output = true;
         } else {
             try ipc.appendMessage(gpa, &client.write_buf, .History, "");
