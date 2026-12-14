@@ -96,6 +96,16 @@ pub fn clientLoop(
     _ = try lib_posix.fcntl(stdout_fd, lib_posix.F.SETFL, stdout_flags | lib_posix.O_NONBLOCK);
     defer _ = lib_posix.fcntl(stdout_fd, lib_posix.F.SETFL, stdout_flags) catch {};
 
+    // Output and SessionEnd can share a single read. Flush whatever stdout
+    // still accepts before restoring its flags, without waiting on a stalled pipe.
+    defer {
+        while (stdout_offset < stdout_buf.items.len) {
+            const n = lib_posix.write(stdout_fd, stdout_buf.items[stdout_offset..]) catch break;
+            if (n == 0) break;
+            stdout_offset += n;
+        }
+    }
+
     const detach_key_disabled = util.isDetachKeyDisabled();
     var saw_session_end = false;
 
@@ -271,7 +281,7 @@ pub fn clientLoop(
             return error.BrokenPipe;
         }
         const unwritten = stdout_buf.items[stdout_offset..];
-        if (unwritten.len > 0 and poll_fds.items.len > 3 and poll_fds.items[3].revents & lib_posix.POLL.OUT != 0) {
+        if (unwritten.len > 0) {
             const n = lib_posix.write(lib_posix.STDOUT_FILENO, unwritten) catch |err| blk: {
                 if (err == error.WouldBlock) break :blk 0;
                 return err;
@@ -815,6 +825,17 @@ pub const Client = struct {
         self.read_buf.deinit();
         self.write_buf.deinit(self.alloc);
         if (self.env_str) |s| gpa.free(s);
+    }
+
+    fn appendHistory(self: *Client, gpa: std.mem.Allocator, tag: ipc.Tag, output: []const u8) !void {
+        const start = self.pendingOutput().len;
+        try ipc.appendMessage(gpa, &self.write_buf, tag, output);
+        // Exempt one solicited response without exempting live bytes
+        // queued before it or allowing pipelined requests to grow forever.
+        if (self.wants_output and self.history_end == 0 and output.len <= ipc.MAX_PAYLOAD_LEN) {
+            self.history_start = start;
+            self.history_end = self.pendingOutput().len;
+        }
     }
 
     fn pendingOutput(self: *const Client) []const u8 {
@@ -1821,14 +1842,7 @@ pub const Daemon = struct {
         self.setPwd(term);
         if (util.serializeTerminal(gpa, term, format)) |output| {
             defer gpa.free(output);
-            const start = client.pendingOutput().len;
-            try ipc.appendMessage(gpa, &client.write_buf, .History, output);
-            // Exempt one solicited response without exempting live bytes
-            // queued before it or allowing pipelined requests to grow forever.
-            if (client.wants_output and client.history_end == 0 and output.len <= ipc.MAX_PAYLOAD_LEN) {
-                client.history_start = start;
-                client.history_end = client.pendingOutput().len;
-            }
+            try client.appendHistory(gpa, .History, output);
             client.has_pending_output = true;
         } else {
             try ipc.appendMessage(gpa, &client.write_buf, .History, "");
@@ -1857,7 +1871,7 @@ pub const Daemon = struct {
         self.setPwd(term);
         const output = util.serializeTerminalRange(gpa, term, format, request.rows);
         defer if (output) |text| gpa.free(text);
-        try ipc.appendMessage(gpa, &client.write_buf, .Capture, output orelse "");
+        try client.appendHistory(gpa, .Capture, output orelse "");
         client.has_pending_output = true;
     }
 
