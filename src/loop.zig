@@ -202,21 +202,21 @@ pub fn clientLoop(
         }
 
         // Handle socket read (incoming Output messages from daemon)
-        if (poll_fds.items[1].revents & lib_posix.POLL.IN != 0) {
+        // HUP can arrive while stdout backpressure has disabled POLLIN.
+        // The peer has closed, so the remaining socket tail is finite.
+        const hung_up = poll_fds.items[1].revents & lib_posix.POLL.HUP != 0;
+        if (hung_up or poll_fds.items[1].revents & lib_posix.POLL.IN != 0) {
             const n = read_buf.read(client_sock_fd) catch |err| {
                 if (err == error.WouldBlock) continue;
                 if (err == error.ConnectionResetByPeer or err == error.BrokenPipe) {
-                    emitSessionEnd(gpa, status_cfg, session_name, .unknown, 0, &saw_session_end, io);
-                    return ClientResult{ .kind = .detach, .session_name = null };
+                    return ClientResult{ .kind = .detach, .session_name = null, .lost_connection = true };
                 }
                 std.log.err("daemon read err={s}", .{@errorName(err)});
                 return err;
             };
             if (n == 0) {
                 std.log.info("server closed connection", .{});
-                emitSessionEnd(gpa, status_cfg, session_name, .unknown, 0, &saw_session_end, io);
-                // Server closed connection
-                return ClientResult{ .kind = .detach, .session_name = null };
+                return ClientResult{ .kind = .detach, .session_name = null, .lost_connection = true };
             }
 
             while (read_buf.next()) |msg| {
@@ -246,6 +246,17 @@ pub fn clientLoop(
                         };
                     },
                     .SessionEnd => {
+                        // The status event can tear down the surface immediately.
+                        // Let a recovering pipe catch up before publishing it.
+                        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 500;
+                        var writable = [_]lib_posix.pollfd{.{ .fd = stdout_fd, .events = lib_posix.POLL.OUT, .revents = 0 }};
+                        while (stdout_offset < stdout_buf.items.len) {
+                            const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+                            if (remaining <= 0 or (lib_posix.poll(&writable, @intCast(remaining)) catch break) == 0) break;
+                            const n_written = lib_posix.write(stdout_fd, stdout_buf.items[stdout_offset..]) catch break;
+                            if (n_written == 0) break;
+                            stdout_offset += n_written;
+                        }
                         if (msg.payload.len == @sizeOf(ipc.SessionEnd)) {
                             const end = std.mem.bytesToValue(ipc.SessionEnd, msg.payload[0..@sizeOf(ipc.SessionEnd)]);
                             emitSessionEnd(gpa, status_cfg, session_name, end.reason, end.code, &saw_session_end, io);
@@ -260,14 +271,13 @@ pub fn clientLoop(
         }
 
         // Handle socket write (flush buffered messages to daemon)
-        if (poll_fds.items[1].revents & lib_posix.POLL.OUT != 0) {
+        if (!hung_up and poll_fds.items[1].revents & lib_posix.POLL.OUT != 0) {
             if (sock_write_buf.items.len > 0) {
                 const n = lib_posix.write(client_sock_fd, sock_write_buf.items) catch |err| blk: {
                     if (err == error.WouldBlock) break :blk 0;
                     if (err == error.ConnectionResetByPeer or err == error.BrokenPipe) {
                         std.log.info("connection reset or broken pipe", .{});
-                        emitSessionEnd(gpa, status_cfg, session_name, .unknown, 0, &saw_session_end, io);
-                        return ClientResult{ .kind = .detach, .session_name = null };
+                        return ClientResult{ .kind = .detach, .session_name = null, .lost_connection = true };
                     }
                     return err;
                 };
@@ -295,10 +305,10 @@ pub fn clientLoop(
             }
         }
 
-        if (poll_fds.items[1].revents & (lib_posix.POLL.HUP | lib_posix.POLL.ERR | lib_posix.POLL.NVAL) != 0) {
+        if (hung_up) continue;
+        if (poll_fds.items[1].revents & (lib_posix.POLL.ERR | lib_posix.POLL.NVAL) != 0) {
             std.log.info("poll hup|err|nval", .{});
-            emitSessionEnd(gpa, status_cfg, session_name, .unknown, 0, &saw_session_end, io);
-            return ClientResult{ .kind = .detach, .session_name = null };
+            return ClientResult{ .kind = .detach, .session_name = null, .lost_connection = true };
         }
     }
 }
@@ -459,7 +469,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                 "SIGTERM received, shutting down gracefully session={s}",
                 .{daemon.session_name},
             );
-            daemon.broadcastSessionEnd(.daemon_died, 0);
+            daemon.broadcastSessionEnd(gpa, &poll_fds, .daemon_died, 0);
             break :daemon_loop;
         }
 
@@ -529,11 +539,8 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                     else
                         128 + @as(i32, @intCast(signal_bits));
                     std.log.info("shell exited pty_fd={d} code={d}", .{ pty_fd, code });
-                    daemon.broadcastSessionEnd(.shell_exit, code);
-                    // Let the rest of this poll iteration complete so client
-                    // write buffers are flushed via the normal POLLOUT path.
-                    // On the next iteration, daemon.running will be false.
-                    daemon.running = false;
+                    daemon.broadcastSessionEnd(gpa, &poll_fds, .shell_exit, code);
+                    break :daemon_loop;
                 } else {
                     // Feed PTY output to terminal emulator for state tracking
                     vt_stream.nextSlice(buf[0..n]);
@@ -707,7 +714,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                             break :clients_loop;
                         },
                         .Kill => {
-                            daemon.broadcastSessionEnd(.daemon_died, 0);
+                            daemon.broadcastSessionEnd(gpa, &poll_fds, .daemon_died, 0);
                             break :daemon_loop;
                         },
                         .Info => if (std.mem.eql(u8, msg.payload, ipc.write_capability_query)) {
@@ -779,6 +786,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 }
 
 const ClientResult = struct {
+    lost_connection: bool = false,
     kind: enum {
         detach,
         switch_session,
@@ -1308,9 +1316,6 @@ pub const Daemon = struct {
             const size = ipc.Resize{ .rows = std.mem.readInt(u16, payload[2..4], .little), .cols = std.mem.readInt(u16, payload[4..6], .little) };
             if (!validSize(size)) return;
             if (payload[1] == 2) try self.reserveCreationResize(gpa, client);
-            // A Tail subscriber can still have a pending role. Its queued
-            // history already has a separate allowance.
-            const initial_attach = !client.wants_output;
             client.role = if (payload[1] == 1) .watch else .interactive;
             client.wants_output = true;
             client.requested = size;
@@ -1323,7 +1328,7 @@ pub const Daemon = struct {
             if (util.serializeTerminalState(gpa, term, client.requested.rows, client.requested.cols)) |snapshot| {
                 defer gpa.free(snapshot);
                 try ipc.appendMessage(gpa, &client.write_buf, .Output, snapshot);
-                if (initial_attach) client.replay_remaining = client.pendingOutput().len;
+                client.replay_remaining = client.pendingOutput().len;
             }
             return;
         }
@@ -1605,12 +1610,33 @@ pub const Daemon = struct {
         };
     }
 
-    fn broadcastSessionEnd(self: *Daemon, reason: ipc.SessionEndReason, code: i32) void {
+    fn broadcastSessionEnd(self: *Daemon, gpa: std.mem.Allocator, polls: *std.ArrayList(lib_posix.pollfd), reason: ipc.SessionEndReason, code: i32) void {
+        // Never inject SessionEnd in the middle of a partially written frame.
+        // Share one shutdown deadline across all readers, including stalled ones.
         const payload = ipc.SessionEnd.init(reason, code);
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 500;
+        polls.clearRetainingCapacity();
         for (self.clients.items) |client| {
-            ipc.send(client.socket_fd, .SessionEnd, std.mem.asBytes(&payload)) catch |err| {
-                std.log.warn("failed to send SessionEnd fd={d}: {s}", .{ client.socket_fd, @errorName(err) });
-            };
+            ipc.appendMessage(gpa, &client.write_buf, .SessionEnd, std.mem.asBytes(&payload)) catch return;
+            polls.append(gpa, .{ .fd = client.socket_fd, .events = lib_posix.POLL.OUT, .revents = 0 }) catch return;
+        }
+        var active = polls.items.len;
+        while (active > 0) {
+            const remaining = deadline - std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (remaining <= 0 or (lib_posix.poll(polls.items, @intCast(remaining)) catch return) == 0) return;
+            for (polls.items, self.clients.items) |*entry, client| {
+                if (entry.revents == 0 or entry.fd < 0) continue;
+                if (entry.revents & lib_posix.POLL.OUT != 0) {
+                    const n = lib_posix.write(entry.fd, client.pendingOutput()) catch |err| blk: {
+                        if (err == error.WouldBlock) continue;
+                        break :blk 0;
+                    };
+                    client.consumeOutput(n);
+                    if (n > 0 and client.pendingOutput().len > 0) continue;
+                }
+                entry.fd = -1;
+                active -= 1;
+            }
         }
     }
 

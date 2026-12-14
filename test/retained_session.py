@@ -2,6 +2,8 @@
 """Exercise a client upgrade against a live session and a blocked stdout pipe."""
 
 import fcntl
+import json
+import time
 import os
 from pathlib import Path
 import select
@@ -50,14 +52,22 @@ def check(client, daemon):
             dd bs=1 count=1 of="$1/input" 2>/dev/null
             printf '\033]7;file://remote.example/%0300d\007DRAINED' 1
             while [ ! -f "$1/quit" ]; do sleep 0.02; done
+            if [ "$3" = burst ]; then
+                dd if=/dev/zero bs=65536 count=24 2>/dev/null
+                touch "$1/exiting"
+            fi
             printf FINAL-MARKER
-        ''', 'fixture', tmp, uri)
+            exit 7
+        ''', 'fixture', tmp, uri, 'burst' if client == daemon else 'simple')
+        status = root / 'status.jsonl'
+        status.touch(mode=0o600)
+        attach_env = dict(env, AMX_STATUS_FILE=str(status), AMX_STATUS_TOKEN='fixture-token')
         master, slave = os.openpty()
         try:
             wait(lambda: run(client, 'reported-cwd', 'upgrade').stdout == uri)
             print('PASS exact selected directory on retained daemon', flush=True)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
-            with subprocess.Popen([client, 'attach', '--existing', 'upgrade'], env=env,
+            with subprocess.Popen([client, 'attach', '--existing', 'upgrade'], env=attach_env,
                                   stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True) as attach:
                 try:
@@ -82,8 +92,17 @@ def check(client, daemon):
                     clipped = run(client, 'reported-cwd', 'upgrade', check=False)
                     assert clipped.returncode and not clipped.stdout, clipped
                     (root / 'quit').touch()
+                    if client == daemon:
+                        wait((root / 'exiting').exists)
+                        time.sleep(0.1)  # Keep stdout blocked across shell exit.
                     tail, errors = attach.communicate(timeout=10)
                     assert b'FINAL-MARKER' in tail, (tail[-100:], errors)
+                    if client == daemon:
+                        assert tail.count(0) == 24 * 65536, tail.count(0)
+                        events = [json.loads(line) for line in status.read_text().splitlines()]
+                        ends = [(e['reason'], e['code']) for e in events if e['event'] == 'session-end']
+                        assert ends == [('shell-exit', 7)], ends
+                        print('PASS exit while blocked, ordered final burst and shell status')
                     print('PASS complete burst, clipped report rejected, final output delivered')
                 finally:
                     if attach.poll() is None:
