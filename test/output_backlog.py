@@ -8,12 +8,11 @@ from pathlib import Path
 import select
 import struct
 import termios
-import socket
 import subprocess
 import sys
 import tempfile
 
-from leadership import Client, environment, wait
+from leadership import environment, wait
 
 
 def check(binary):
@@ -26,10 +25,12 @@ def check(binary):
                                   check=True, timeout=10).stdout
 
         run('create', 'flow', '/bin/sh', '-c',
-            'printf FLOWREADY; while [ ! -f "$1/go" ]; do sleep 0.02; done; '
+            'await_file() { n=0; while [ ! -f "$1" ]; do n=$((n+1)); '
+            '[ "$n" -lt 3000 ] || exit 2; sleep 0.02; done; }; '
+            'printf FLOWREADY; await_file "$1/go"; '
             'dd if=/dev/zero bs=65536 count=192 2>/dev/null; '
             'printf "\\033]7;file://remote.example/after\\007"; '
-            'touch "$1/finished"; exec sleep 90', 'fixture', tmp)
+            'printf AFTERBURST; touch "$1/finished"; await_file "$1/quit"; printf DONE', 'fixture', tmp)
         try:
             status = root / 'flow.jsonl'
             status.touch(mode=0o600)
@@ -39,40 +40,65 @@ def check(binary):
                                       env=dict(env, AMX_STATUS_FILE=str(status), AMX_STATUS_TOKEN='flow'),
                                       stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       start_new_session=True)
-            peer = Client(str(root / 'flow'))
-            try:
+
+            def watch():
+                return subprocess.Popen([binary, 'watch', 'flow'], env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def await_ready(process, marker=b'FLOWREADY'):
                 output = bytearray()
 
                 def ready():
-                    if select.select([attach.stdout], [], [], 0.1)[0]:
-                        output.extend(os.read(attach.stdout.fileno(), 65536))
-                    return b'FLOWREADY' in output
+                    if select.select([process.stdout], [], [], 0.1)[0]:
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        assert chunk, 'client exited before the initial snapshot'
+                        output.extend(chunk)
+                    return marker in output
 
                 wait(ready)
-                peer.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
-                peer.attach(1)
+
+            peer = watch()
+            try:
+                await_ready(attach)
+                await_ready(peer)
                 (root / 'go').touch()
                 wait((root / 'finished').exists, timeout=45)
                 assert b'name=flow' in run('list'), 'the daemon exited with the slow peer'
-                received = 0
-                while chunk := peer.sock.recv(65536):
-                    received += len(chunk)
-                    assert received < 12 * 1024 * 1024, 'the daemon retained the full stream'
+                received, errors = peer.communicate(timeout=5)
+                assert len(received) < 12 * 1024 * 1024, 'the daemon retained the full stream'
+                assert peer.returncode == 1 and b'reconnect' in errors, (peer.returncode, errors)
                 assert run('reported-cwd', 'flow').endswith(b'/after'), 'lost the final OSC 7 report'
                 attach.communicate(timeout=5)
                 events = [json.loads(line) for line in status.read_text().splitlines()]
                 reasons = [e['reason'] for e in events if e['event'] == 'session-end']
                 assert reasons == ['detached'], reasons
+                peer = watch()
+                await_ready(peer, b'AFTERBURST')
+                subprocess.run([binary, 'detach'], env=dict(env, ZMX_SESSION='flow'),
+                               check=True, capture_output=True, timeout=5)
+                _, errors = peer.communicate(timeout=5)
+                assert peer.returncode == 1 and b'reconnect' in errors, (peer.returncode, errors)
+                print('PASS explicit detach interrupted the watcher')
+                peer = watch()
+                await_ready(peer, b'AFTERBURST')
+                (root / 'quit').touch()
+                final, errors = peer.communicate(timeout=5)
+                assert peer.returncode == 0 and b'DONE' in final, (peer.returncode, errors)
+                wait(lambda: not (root / 'flow').exists())
+                print('PASS interrupted Watch failed, reconnect delivered final output and exited cleanly')
                 print('PASS stalled Watch and attach evicted, same daemon available for reconnect')
             finally:
-                peer.close()
+                if peer.poll() is None:
+                    peer.kill()
+                peer.wait()
                 if attach.poll() is None:
                     attach.kill()
                 attach.wait()
                 os.close(master)
                 os.close(slave)
         finally:
-            run('kill', 'flow')
+            if b'name=flow' in run('list'):
+                run('kill', 'flow')
 
 
 if __name__ == '__main__':
