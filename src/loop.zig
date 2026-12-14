@@ -79,6 +79,7 @@ pub fn clientLoop(
     var stdout_buf = try std.ArrayList(u8).initCapacity(gpa, 4096);
     defer stdout_buf.deinit(gpa);
     var stdout_offset: usize = 0;
+    var pause_output = false;
 
     const stdin_fd = lib_posix.STDIN_FILENO;
 
@@ -125,7 +126,12 @@ pub fn clientLoop(
         });
 
         // Poll socket for read, and also for write if we have pending data
-        var sock_events: i16 = lib_posix.POLL.IN;
+        // Leave room for a complete replay frame. Stop pulling live data
+        // while the terminal is blocked, but keep servicing input and resize.
+        const pending = stdout_buf.items.len - stdout_offset;
+        if (pending >= 1024 * 1024) pause_output = true;
+        if (pending <= 512 * 1024) pause_output = false;
+        var sock_events: i16 = if (pause_output) 0 else lib_posix.POLL.IN;
         if (sock_write_buf.items.len > 0) {
             sock_events |= lib_posix.POLL.OUT;
         }
@@ -597,6 +603,12 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
             const client = daemon.clients.items[i];
             const revents = poll_fds.items[i + 3].revents;
 
+            // Only remove clients in the reverse pass so poll indices stay valid.
+            if (client.overOutputBudget()) {
+                _ = daemon.closeClient(gpa, client, i, false);
+                continue;
+            }
+
             if (revents & lib_posix.POLL.IN != 0) {
                 const n = client.read_buf.read(client.socket_fd) catch |err| {
                     if (err == error.WouldBlock) continue;
@@ -617,6 +629,10 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                 }
 
                 while (client.read_buf.next()) |msg| {
+                    if (client.overOutputBudget()) {
+                        _ = daemon.closeClient(gpa, client, i, false);
+                        continue :clients_loop;
+                    }
                     client.has_request = true;
                     if (!daemon.allowsManagedRequest(client, msg.header.tag, msg.payload)) {
                         try ipc.appendMessage(gpa, &client.write_buf, .Unsupported, ipc.managed_refusal);
@@ -712,7 +728,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
             if (revents & lib_posix.POLL.OUT != 0) {
                 // Flush pending output buffers
-                const n = lib_posix.write(client.socket_fd, client.write_buf.items) catch |err| blk: {
+                const n = lib_posix.write(client.socket_fd, client.pendingOutput()) catch |err| blk: {
                     if (err == error.WouldBlock) break :blk 0;
                     // Error on write, close client
                     const last = daemon.closeClient(gpa, client, i, false);
@@ -721,7 +737,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                 };
 
                 if (n > 0) {
-                    client.write_buf.replaceRange(gpa, 0, n, &[_]u8{}) catch unreachable;
+                    client.consumeOutput(n);
                 }
 
                 if (client.write_buf.items.len == 0) {
@@ -779,6 +795,8 @@ pub const Client = struct {
     has_request: bool = false,
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
+    write_offset: usize = 0,
+    replay_remaining: usize = 0,
     env_str: ?[]u8 = null,
 
     pub fn deinit(self: *Client, gpa: std.mem.Allocator) void {
@@ -788,10 +806,29 @@ pub const Client = struct {
         if (self.env_str) |s| gpa.free(s);
     }
 
+    fn pendingOutput(self: *const Client) []const u8 {
+        return self.write_buf.items[self.write_offset..];
+    }
+
+    fn consumeOutput(self: *Client, count: usize) void {
+        self.replay_remaining -|= count;
+        self.write_offset += count;
+        if (self.write_offset >= self.pendingOutput().len) {
+            self.write_buf.replaceRangeAssumeCapacity(0, self.write_offset, &.{});
+            self.write_offset = 0;
+        }
+    }
+
+    // An initial scrollback snapshot can exceed the live stream budget.
+    // Exempt its remaining prefix only until those bytes reach the socket.
+    fn overOutputBudget(self: *const Client) bool {
+        return self.wants_output and self.pendingOutput().len - self.replay_remaining > 8 * 1024 * 1024;
+    }
+
     fn receivesOutput(self: *const Client, is_managed: bool) bool {
         // Older tail clients never send a request. Keep their stream available,
         // but bound the backlog for undecided clients that do not read.
-        return self.wants_output or (!is_managed and !self.has_request and self.write_buf.items.len < 65536);
+        return self.wants_output or (!is_managed and !self.has_request and self.pendingOutput().len < 65536);
     }
 
     fn setEnv(self: *Client, gpa: std.mem.Allocator, env_str: []const u8) !void {
@@ -1248,6 +1285,7 @@ pub const Daemon = struct {
             if (util.serializeTerminalState(gpa, term, client.requested.rows, client.requested.cols)) |snapshot| {
                 defer gpa.free(snapshot);
                 try ipc.appendMessage(gpa, &client.write_buf, .Output, snapshot);
+                client.replay_remaining = client.pendingOutput().len;
             }
             return;
         }
@@ -1605,6 +1643,7 @@ pub const Daemon = struct {
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
         if (!validSize(resize)) return;
         try self.reserveCreationResize(gpa, client);
+        const initial_attach = !client.wants_output;
         client.role = .legacy;
         client.is_terminal = true;
         client.wants_output = true;
@@ -1634,6 +1673,7 @@ pub const Daemon = struct {
                         .{@errorName(err)},
                     );
                 };
+                if (initial_attach) client.replay_remaining = client.pendingOutput().len;
                 client.has_pending_output = true;
             }
         }
