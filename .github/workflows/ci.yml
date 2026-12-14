@@ -49,5 +49,8 @@ jobs:
       - name: Verified kill regression
         run: python3 -B test/verified_kill.py zig-out/bin/zmx
 
+      - name: Slow Watch and reported directory
+        run: zig build -Doptimize=ReleaseSafe && python3 -B test/output_backlog.py zig-out/bin/zmx
+
       - name: PR automation tests
         run: node --test .github/scripts/test/*.test.mjs

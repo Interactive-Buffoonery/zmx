@@ -21,6 +21,12 @@
 > - **AMX out-of-band protocol** — a status channel (`AMX_STATUS_FILE`/`AMX_STATUS_TOKEN`),
 >   `attached`/`session-end` events, and a cwd query, so the parent app can observe
 >   sessions without scraping the PTY.
+> - **Reported directory** — `zmx reported-cwd <name>` prints the last OSC 7
+>   directory from that daemon without a trailing newline. This can differ
+>   from the local foreground job’s directory during SSH.
+> - **Slow attachments** — a subscriber that falls more than 8 MiB behind
+>   live output disconnects. Reattach to replay retained scrollback. The
+>   initial replay does not count toward the live output limit.
 > - **Existing-only attach** — attach to a verified live session without creating one.
 > - **Typed roles and authority** — watch-only or interactive clients, explicit takeover,
 >   leaderless recovery with reconnect grace, and an ordered input/resize queue.
