@@ -379,6 +379,16 @@ load test_helper
   [ "$status" -ne 0 ]
 }
 
+@test "write: a reader error fails the transfer" {
+  printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/cat"
+  chmod +x "$BATS_TEST_TMPDIR/cat"
+  printf 'export PATH="%s:$PATH"\n' "$BATS_TEST_TMPDIR" | timeout 10 "$ZMX" run test-write-cat
+
+  run timeout 10 "$ZMX" write test-write-cat "$BATS_TEST_TMPDIR/dst" <<< contents
+  [ "$status" -eq 1 ]
+  [[ "$output" == *WriteFailed* ]]
+}
+
 @test "write: empty file succeeds without head error" {
   local dst="$BATS_TEST_TMPDIR/empty.bin"
 
