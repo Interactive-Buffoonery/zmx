@@ -210,6 +210,8 @@ def handshake_deadlines(binary, root):
                     if mode == 'busy-accept':
                         conn.sendall(HEADER.pack(ACCEPT, 16) + struct.pack('<QQ', 1, 1))
                         conn.sendall(HEADER.pack(1, 2) + b'OK')
+                        # SessionEnd: shell exit, code 0. A bare close is an interrupted stream.
+                        conn.sendall(HEADER.pack(14, 8) + struct.pack('<Bxxxi', 1, 0))
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except OSError as error:
